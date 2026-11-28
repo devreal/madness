@@ -84,10 +84,7 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
     std::vector<poperatorT> ops = SCF::make_bsh_operators(world, eps, param);
 
     if (tile == device_bsh_auto_tile) tile = device_bsh_tile(world, Vpsi);
-    // tiles: every group in as many parts, so none is smaller than the smallest group
-    long min_group = N;
-    for (mra::FunctionGroup b = 0; b < nb; ++b) min_group = std::min(min_group, size(b));
-    const long ntiles = (tile == 0) ? 1 : std::clamp<long>((N + long(tile) - 1) / long(tile), 1, std::max<long>(min_group, 1));
+    const long ntiles = device_num_tiles(*L, tile);
 
     DeviceOperatorCache local_cache;
     if (!cache) cache = &local_cache;
@@ -103,33 +100,19 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
     rnorm.assign(N, 0.0);
     for (long t = 0; t < ntiles; ++t) {
         const bool last = (t == ntiles - 1);
-        // the orbitals of the tile in each group b, ascending
-        std::vector<std::vector<long>> orb(nb);
-        std::vector<mra::size_type> sizes(nb);
-        for (mra::FunctionGroup b = 0; b < nb; ++b) {
-            if (spread)
-                for (long o = off(b) + t; o < off(b) + size(b); o += ntiles) orb[b].push_back(o);
-            else
-                for (long o = off(b) + size(b) * t / ntiles; o < off(b) + size(b) * (t + 1) / ntiles; ++o)
-                    orb[b].push_back(o);
-            sizes[b] = mra::size_type(orb[b].size());
-        }
-        // the tile in the groups of the orbitals: on their process groups
-        const DeviceLayout LT = (ntiles == 1) ? L : std::make_shared<const mra::FunctionGroupLayout>(sizes, L->procs());
-        std::vector<Tensor<double>> F(nb), Sel(nb), Place(nb);
+        const DeviceTile T = device_tile(L, ntiles, t, spread);
+        const auto& orb = T.orb;
+        const DeviceLayout& LT = T.layout;
+        const auto& Sel = T.select;
+        const auto& Place = T.place;
+        std::vector<Tensor<double>> F(nb);
         std::vector<poperatorT> tops;
         for (mra::FunctionGroup b = 0; b < nb; ++b) {
-            const long T = long(orb[b].size());
-            F[b] = Tensor<double>(size(b), T);
-            Sel[b] = Tensor<double>(size(b), T);
-            Place[b] = Tensor<double>(T, size(b));
+            const long nt = long(orb[b].size());
+            F[b] = Tensor<double>(size(b), nt);
             for (long i = 0; i < size(b); ++i)
-                for (long j = 0; j < T; ++j) F[b](i, j) = 2.0 * fockp(off(b) + i, orb[b][j]);
-            for (long j = 0; j < T; ++j) {
-                Sel[b](orb[b][j] - off(b), j) = 1.0;
-                Place[b](j, orb[b][j] - off(b)) = 1.0;
-                tops.push_back(ops[orb[b][j]]);   // in the order of the tile's functions
-            }
+                for (long j = 0; j < nt; ++j) F[b](i, j) = 2.0 * fockp(off(b) + i, orb[b][j]);
+            for (long j = 0; j < nt; ++j) tops.push_back(ops[orb[b][j]]);   // in the order of the tile's functions
         }
 
         DeviceGraph g(world, "bsh_residual");
@@ -158,7 +141,7 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
         g.execute();
         const Tensor<double> n = g.get(norms);   // per group, at its offset in the tile
         for (mra::FunctionGroup b = 0; b < nb; ++b)
-            for (long j = 0; j < long(orb[b].size()); ++j) rnorm[orb[b][j]] = n(long(LT->offset(b)) + j);
+            for (long j = 0; j < long(orb[b].size()); ++j) rnorm[orb[b][j]] = n(T.index(b, j));
     }
     check_device_tree(r, "device_bsh_residual");
     return r;

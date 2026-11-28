@@ -114,15 +114,21 @@ namespace madness {
         /// of `like`; out is set by execute()
         void store(Functions f, functionT& out, const functionT& like);
 
-        /// v psi_i for one (host) function v, truncated with tol unless tol == 0
-        Functions apply_local_potential(const functionT& v, Functions psi, double tol);
+        /// v psi_i for one (host) function v, truncated with tol unless tol == 0; the products
+        /// screened with screen_tol as madness::mul_sparse(v, psi, screen_tol) (see multiply)
+        Functions apply_local_potential(const functionT& v, Functions psi, double tol, double screen_tol = 0.0);
         /// the same for one function v of this graph
-        Functions apply_local_potential(Functions v, Functions psi, double tol);
+        Functions apply_local_potential(Functions v, Functions psi, double tol, double screen_tol = 0.0);
         /// sum_i occ_i psi_i^2 (cf. SCF::make_density): one function
         Functions density(Functions psi, const tensorT& occ);
         /// a_i b_i (a and b of the same size) or a_0 b_i (a of size 1), compressed, truncated
-        /// with tol unless tol == 0
-        Functions multiply(Functions a, Functions b, double tol, const std::string& name = "multiply");
+        /// with tol unless tol == 0. With screen_tol > 0, screened as madness::mul_sparse(a, b,
+        /// screen_tol): a product ends where the terms refining it further would add are estimated
+        /// below the truncation tolerance of screen_tol * MUL_SCREENING_SAFETY there
+        /// (mra::MultiplyScreening; always one tree level per task, see MRA_TTG_MULTIPLY_LEVELS).
+        /// MRA_TTG_MULTIPLY_SCREEN=0 turns the screening off.
+        Functions multiply(Functions a, Functions b, double tol, const std::string& name = "multiply",
+                           double screen_tol = 0.0);
         /// op(in_i) for one convolution operator (e.g., Coulomb), compressed and truncated with
         /// tol unless tol == 0. With a cache, the MRA-TTG operator made for op is kept there and
         /// reused, with every level of 1D matrices it generated, while op stays the same.
@@ -138,12 +144,16 @@ namespace madness {
         /// sum_k c[k] f[k]_i for two or more sets f[k] of the same size, not truncated. Every node of the
         /// result is new, so the sets may be fed with keep (see mra::FunctionVector).
         Functions combine(const std::vector<double>& c, const std::vector<Functions>& f);
-        /// out_j = sum_i in_i U(i,j), truncated with tol unless tol == 0
-        Functions transform(Functions in, const Tensor<double>& U, double tol, const std::string& name = "transform");
+        /// out_j = sum_i in_i U(i,j), truncated with tol unless tol == 0. Screened with screen_tol
+        /// (by default tol): out_j is left zero at a node where sum_i |U(i,j)| ||in_i|| is at most
+        /// its truncation tolerance there (mra::TransformScreening); 0 does not screen.
+        Functions transform(Functions in, const Tensor<double>& U, double tol, const std::string& name = "transform",
+                            double screen_tol = -1.0);
         /// the same with U computed in the graph; M is the number of columns of U. With the
         /// functions in several groups, block_diagonal declares that U does not couple them
         /// (e.g., a scaling): each group then transforms its own, without communication.
-        Functions transform(Functions in, Matrix U, std::size_t M, double tol, bool block_diagonal = false);
+        Functions transform(Functions in, Matrix U, std::size_t M, double tol, bool block_diagonal = false,
+                            double screen_tol = -1.0);
         /// [a, b]: the functions of a followed by those of b
         Functions concat(Functions a, Functions b);
 
@@ -202,6 +212,8 @@ namespace madness {
         ~DeviceRange();
         DeviceRange(const DeviceRange&) = delete;
         DeviceRange& operator=(const DeviceRange&) = delete;
+    private:
+        const char* name_;   ///< for the memory report at its end (MRA_TTG_MEMORY_REPORT)
     };
 
     /// the number of devices MRA-TTG uses per process: the largest of all processes (collective)
@@ -299,6 +311,28 @@ namespace madness {
                                         DeviceOperatorCache* cache = nullptr,
                                         std::size_t tile = device_bsh_auto_tile);
 
+    /// tile of device_potential: chosen by device_vpsi_tile
+    inline constexpr std::size_t device_vpsi_auto_tile = std::size_t(-1);
+
+    /// the number of orbitals per V*psi graph whose data fits in device memory (0: all of them),
+    /// estimated from the size of the orbitals (their nonzero nodes, at least min_nodes_per_orbital
+    /// on average: for orbitals not yet refined for the threshold), k and the device memory pools of
+    /// all processes. Collective.
+    std::size_t device_vpsi_tile(World& world, DeviceFunctions& psi, double min_nodes_per_orbital = 0.0);
+
+    /// Vpsi = v psi - hf_coeff K psi with v = vlocal + vxc (vxc may be empty), truncated once as in
+    /// SCF::apply_potential, the products v psi screened as mul_sparse(v, psi, vtol) there (see
+    /// DeviceGraph::multiply), and the potential-energy matrix pe(i, j) = <Vpsi_i|psi_j>; with
+    /// hf_coeff != 0 also kx_i = <K psi_i|psi_i>. psi is kept, vlocal and Kpsi are consumed, Vpsi
+    /// (empty) receives the result. The orbitals are processed in tiles of about `tile` orbitals,
+    /// one graph each, which bounds the device memory of the (untruncated) products (0: all in one;
+    /// device_vpsi_auto_tile: see device_vpsi_tile, with min_nodes_per_orbital); with the orbitals
+    /// in several groups, a tile is a part of every group.
+    Tensor<double> device_potential(World& world, DeviceFunctions& psi, DeviceFunctions& vlocal,
+                                    const functionT& vxc, DeviceFunctions& Kpsi, double hf_coeff, double vtol,
+                                    DeviceFunctions& Vpsi, std::vector<double>& kx,
+                                    std::size_t tile = device_vpsi_auto_tile, double min_nodes_per_orbital = 0.0);
+
     /// Vpsi_i = v psi_i for one (host) function v, truncated with tol unless tol == 0; psi is kept
     void device_apply_local_potential(World& world, const functionT& v, DeviceFunctions& psi,
                                       DeviceFunctions& Vpsi, double tol);
@@ -309,12 +343,21 @@ namespace madness {
     /// The growth of the orbitals (nodes per orbital) from those converged for a threshold to those
     /// converged for the next one of the protocol: their first iterations at the tighter threshold
     /// refine them (water10 HF, k=6 at 1e-4 to k=8 at 1e-6: 92 to 253 nodes, water20: 100 to 319
-    /// over two iterations), and their products refine far beyond them right away. An exchange tile
-    /// sized for the unrefined orbitals evicts; one sized for orbitals this much larger does not.
-    inline constexpr double device_exchange_unrefined_growth = 4.0;
+    /// over two iterations). Unscreened, their products refined far beyond them right away, and an
+    /// exchange tile sized for the unrefined orbitals evicted, one sized for orbitals 4 times larger
+    /// did not. Screened as mul_sparse (MRA_TTG_MULTIPLY_SCREEN, on by default) the products follow
+    /// the orbitals: on water47 HF at the start of k=8 the tiles sized for 4 times the orbitals
+    /// were 16 times smaller than what fits, so the tiles are sized for the orbitals as they are.
+    inline constexpr double device_exchange_unrefined_growth = 1.0;
 
     /// the average number of nonzero nodes of the orbitals. Collective.
     double device_nodes_per_orbital(World& world, DeviceFunctions& psi);
+
+    /// with MRA_TTG_MEMORY_REPORT set: prints, on every process, the host memory of the process
+    /// (resident set: anonymous and shared), glibc's heap (in use, free) and the Umpire allocators
+    /// (in use, held from upstream, high-water mark), among them TTG's pinned pool, which holds the
+    /// host side of every MRA-TTG buffer. Not collective.
+    void device_memory_report(World& world, const std::string& where);
 
     /// the number of orbital pairs per exchange graph whose data fits in device memory (0: all of
     /// them), estimated from the size of the orbitals (their nonzero nodes, at least

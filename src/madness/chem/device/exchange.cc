@@ -69,8 +69,17 @@ namespace madness {
 /// 325), i.e. ~18 trees per pair in half the pool. Water10 HF at k=8, thresh 1e-6 (four A100s,
 /// half of 159 GB) with 253 nodes per orbital: 425 pairs per graph evict (49.6 s), 255 do not
 /// (2.0 s), i.e. 23-38 trees per pair. A graph that evicts is 25-60 times slower, while graphs
-/// of half the size cost only ~10 % more, so this errs on the large side.
-static constexpr double exchange_pair_trees = 40.0;
+/// of half the size cost only ~10 % more, so this errs on the large side. Those were unscreened
+/// products; screened as mul_sparse (water47 HF at k=8, thresh 1e-6, four A100s, a pool share of
+/// 0.2, four tiles overlapped): 60 tiles of 462 pairs do not evict, nor do 120 or 240, so the
+/// pairs hold at most a quarter of the 40 trees assumed before. With the orbitals refined for
+/// 1e-6 (~350 nodes each) 60 tiles do not evict either, which is 5 trees per pair in the share.
+/// Rechecked after the tile kernels' view lookups stopped scanning the sparsity of the whole
+/// tile: 30 tiles of 924 pairs do not evict there either (at most 2.5 trees per pair), and the
+/// refined exchanges take 37-40 s with 30 or 60 tiles against 44-47 s with the 120 that 10
+/// trees gave. 5 keeps a factor of two; exchange_max_pairs_default then decides the tile on
+/// water47 throughout.
+static constexpr double exchange_pair_trees = 5.0;
 /// the exchange tiles per graph, overlapped (see device_exchange; MRA_TTG_EXCHANGE_OVERLAP overrides
 /// it, 1: one graph per tile)
 static constexpr std::size_t exchange_overlap_tiles = 4;
@@ -80,6 +89,19 @@ static constexpr std::size_t exchange_overlap_tiles = 4;
 /// manager left without memory it can evict can stall. MRA_TTG_EXCHANGE_POOL_SHARE overrides it.
 static constexpr double exchange_pool_share_single = 0.5;
 static constexpr double exchange_pool_share_multi = 0.3;
+
+/// the most pairs in a tile, whatever fits: larger exchange graphs are slower without evicting
+/// (water47 HF at k=6, four A100s: 15-17 tiles of ~1700 pairs take 23-28 s per exchange, 30-60
+/// tiles of 460-920 pairs 12-16 s). Rechecked after the view-lookup fix (same case, s per
+/// exchange): 231 pairs 14.6, 462 12.2, 693 12.6, 924 13.3, 1734 20.2.
+/// MRA_TTG_EXCHANGE_MAX_PAIRS overrides it (0: no limit).
+static constexpr std::size_t exchange_max_pairs_default = 500;
+
+static double exchange_max_pairs() {
+    if (const char* s = std::getenv("MRA_TTG_EXCHANGE_MAX_PAIRS"); s != nullptr && *s != '\0')
+        return double(std::stoul(s));
+    return double(exchange_max_pairs_default);
+}
 
 static double exchange_pool_share(World& world) {
     if (const char* s = std::getenv("MRA_TTG_EXCHANGE_POOL_SHARE"); s != nullptr && *s != '\0') {
@@ -167,8 +189,11 @@ std::size_t device_exchange_tile(World& world, DeviceFunctions& psi, double min_
     // part of the pool stays with what the graph does not hold per pair: the resident orbitals,
     // K, the operator tables and the buffers PaRSEC keeps for reuse
     const double share = exchange_pool_share(world);
-    const double fit = items_that_fit(world, local_bytes_per_pair, share * local_pool);
-    if (fit < 0) return 0;   // no device pool known: one graph
+    double fit = items_that_fit(world, local_bytes_per_pair, share * local_pool);
+    const double max_pairs = exchange_max_pairs();
+    if (fit < 0 && max_pairs <= 0) return 0;   // no device pool known: one graph
+    const bool capped = max_pairs > 0 && (fit < 0 || fit > max_pairs);
+    if (capped) fit = max_pairs;
     // for the report: the smallest pool and the largest share of the nodes of a process
     double min_pool = local_pool, max_nodes = local_nodes;
     world.gop.min(min_pool);
@@ -181,7 +206,8 @@ std::size_t device_exchange_tile(World& world, DeviceFunctions& psi, double min_
               std::size_t(nodes / N), floored ? "nodes per orbital (expected; fewer now), up to" : "nodes per orbital, up to", std::lround(100.0 * max_nodes / nodes),
               "% of them on one process, about", std::lround(exchange_pair_trees * (nodes / N) * node_bytes / 1e6),
               "MB per pair; ", std::lround(100 * share), "% of the smallest device pool,",
-              std::lround(min_pool / 1e9), "GB )");
+              std::lround(min_pool / 1e9), capped ? "GB; at most" : "GB )",
+              capped ? std::to_string(std::lround(max_pairs)) + " pairs per tile )" : std::string());
     return tile;
 }
 
@@ -232,6 +258,49 @@ std::size_t device_bsh_tile(World& world, DeviceFunctions& Vpsi) {
     return tile;
 }
 
+/// the device memory an orbital holds in a V*psi graph, in trees of the size of psi (at least the
+/// expected size of the refined orbitals, as for the exchange): its product with the potential
+/// before truncation, the truncated product, K psi and the result placed into Vpsi. Unscreened,
+/// on water47 HF at the start of k=8 (thresh 1e-6, 693 nodes per orbital expected, four A100s),
+/// the 235 orbitals in one graph held about 236 GB of device and pinned host memory, 44 trees of
+/// psi per orbital. Screened as mul_sparse, the products no longer follow the potential's
+/// refinement: all 235 in one graph evict only slightly at k=8 (a pool share of 0.2 against all
+/// of it), 118 per graph do not.
+static constexpr double vpsi_psi_trees = 24.0;
+
+std::size_t device_vpsi_tile(World& world, DeviceFunctions& psi, double min_nodes_per_orbital) {
+    const double N = double(psi.size());
+    double local_nodes = local_orbital_nodes(psi);
+    const double local_pool = double(local_device_pool_bytes());
+    double nodes = local_nodes;
+    world.gop.sum(nodes);
+    if (nodes == 0 || N == 0) return 0;
+    // orbitals not yet refined for this threshold: sized for the orbitals they will become
+    const bool floored = min_nodes_per_orbital * N > nodes;
+    if (floored) {
+        const double scale = min_nodes_per_orbital * N / nodes;
+        local_nodes *= scale;
+        nodes *= scale;
+    }
+    const double k = FunctionDefaults<3>::get_k();
+    const double node_bytes = 8.0 * 8 * k * k * k;   // (2k)^3 doubles
+    // the trees of an orbital are distributed over the processes like the orbitals
+    const double local_bytes_per_orbital = vpsi_psi_trees * (local_nodes / N) * node_bytes;
+    const double share = exchange_pool_share(world);
+    const double fit = items_that_fit(world, local_bytes_per_orbital, share * local_pool);
+    if (fit < 0) return 0;   // no device pool known: one graph
+    double min_pool = local_pool;
+    world.gop.min(min_pool);
+    const double ntiles = std::ceil(N / std::max(fit, 1.0));
+    const std::size_t tile = fit >= N ? 0 : std::size_t(std::ceil(N / ntiles));
+    if (world.rank() == 0)
+        print("device V*psi:", std::size_t(N), "orbitals in", std::size_t(ntiles), "tile(s) (",
+              std::size_t(nodes / N), floored ? "nodes per orbital (expected; fewer now), about" : "nodes per orbital, about",
+              std::lround(vpsi_psi_trees * (nodes / N) * node_bytes / 1e6), "MB per orbital; ",
+              std::lround(100 * share), "% of the smallest device pool,", std::lround(min_pool / 1e9), "GB )");
+    return tile;
+}
+
 namespace {
 
 /// the blocks (a, b), a <= b, of the pairs of nb groups in rounds, every group in one block of
@@ -269,6 +338,8 @@ struct PairChunk { int a, b; std::vector<std::pair<long, long>> pairs; };
 void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCache& cache,
                            const std::vector<PairChunk>& chunks, DeviceFunctions& K) {
     const double thresh = FunctionDefaults<3>::get_thresh();
+    // the screening of the products, as the host Exchange's mul_sparse(..., mul_tol)
+    const double mul_tol = thresh * 0.1;
     const DeviceLayout L = layout_of(psi);
     const auto off = [&](int b) { return long(L->offset(mra::FunctionGroup(b))); };
     const auto size = [&](int b) { return long(L->group_size(mra::FunctionGroup(b))); };
@@ -360,13 +431,13 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
     // [ttg: regroup x2 + transform x2 + multiply + compress/truncate], per block
     auto A = g.transform(g.regroup(f, LA, targets(to_a), "x-to-A"), Ua, LP, 0.0, "x-A");
     auto Bf = g.transform(g.regroup(f, LB, targets(to_b), "x-to-B"), Ub, LP, 0.0, "x-B");
-    auto pair = g.multiply(A, Bf, thresh, "x-pair");
+    auto pair = g.multiply(A, Bf, thresh, "x-pair", mul_tol);
     // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
     auto v = g.convolution(cache.exchange_op, pair, thresh, &cache);
     // [ttg: regroup x2 + transform x2 + multiply + compress + transform], per directed set
     auto C = g.transform(g.regroup(f, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
     auto W = g.transform(g.regroup(v, LV, targets(v_to), "x-to-W"), Uw, LD, 0.0, "x-W");
-    auto kp = g.transform(g.multiply(C, W, 0.0, "x-dir"), Us, LT, 0.0, "x-sum");
+    auto kp = g.transform(g.multiply(C, W, 0.0, "x-dir", mul_tol), Us, LT, 0.0, "x-sum");
     // the contributions to their groups, summed there (and to K so far)
     std::vector<std::pair<DeviceGraph::Functions, std::function<int(int)>>> parts;
     parts.emplace_back(kp, [targets = std::vector<int>([&] {
@@ -385,6 +456,8 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
                                 std::size_t tile, double min_nodes_per_orbital) {
     const long N = long(psi.size());
     const double thresh = FunctionDefaults<3>::get_thresh();
+    // the screening of the products, as the host Exchange's mul_sparse(..., mul_tol)
+    const double mul_tol = thresh * 0.1;
     if (!cache.exchange_op) cache.exchange_op = poperatorT(CoulombOperatorPtr(world, lo, thresh));
     if (tile == device_exchange_auto_tile) tile = device_exchange_tile(world, psi, min_nodes_per_orbital);
 
@@ -511,13 +584,14 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
                 return g.transform(f, m, std::size_t(U.dim(1)), 0.0);
             };
             // [ttg: transform x2 + multiply + compress/truncate], after the previous tile's V
-            auto pair = g.multiply(select(Ua, prev_v, "x-A"), select(Ub, prev_v, "x-B"), thresh, "x-pair");
+            auto pair = g.multiply(select(Ua, prev_v, "x-A"), select(Ub, prev_v, "x-B"), thresh, "x-pair", mul_tol);
             // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
             auto v = g.convolution(cache.exchange_op, pair, thresh, &cache);
             prev_v = g.norms(v);
             // [ttg: transform x2 + multiply + compress + transform (sum over the sources)]; the
             // sources (2T functions) are selected once V is complete, not held through the convolution
-            auto kp = g.transform(g.multiply(select(Uc, prev_v, "x-C"), g.transform(v, Uw, 0.0, "x-W"), 0.0, "x-dir"),
+            auto kp = g.transform(g.multiply(select(Uc, prev_v, "x-C"), g.transform(v, Uw, 0.0, "x-W"), 0.0, "x-dir",
+                                             mul_tol),
                                   Us, 0.0, "x-sum");
             acc = acc ? g.gaxpy(1.0, *acc, 1.0, kp, 0.0) : kp;
         }

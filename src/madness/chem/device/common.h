@@ -35,6 +35,7 @@
 /// \file device/common.h
 /// \brief Helpers shared by the MRA-TTG graphs of the SCF (device/*.cc only).
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -45,6 +46,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <functional>
@@ -363,6 +365,60 @@ inline auto device_devicemap() {
 /// the groups a device vector was stored in (one group if it never was)
 inline DeviceLayout layout_of(DeviceFunctions& d) { return fv(d).layout() ? fv(d).layout() : one_group(d.size()); }
 
+/// the number of tiles of about `tile` functions (0: one) of a set in the groups L: every group is
+/// cut into as many parts, so there are no more tiles than functions in the smallest group
+inline long device_num_tiles(const mra::FunctionGroupLayout& L, std::size_t tile) {
+    long N = 0, min_group = std::numeric_limits<long>::max();
+    for (mra::FunctionGroup b = 0; b < L.num_groups(); ++b) {
+        N += long(L.group_size(b));
+        min_group = std::min(min_group, long(L.group_size(b)));
+    }
+    if (tile == 0 || N == 0) return 1;
+    return std::clamp<long>((N + long(tile) - 1) / long(tile), 1, std::max<long>(min_group, 1));
+}
+
+/// tile t of ntiles of a set in the groups L: a part of every group, so that the tile is in the
+/// groups of the set, smaller, and transforms select and place its parts within each group,
+/// without communication. A part is every ntiles-th function of the group (spread, see
+/// device_spread_tiles: a tile of neighboring localized orbitals would lie on a few devices) or a
+/// contiguous range.
+struct DeviceTile {
+    std::vector<std::vector<long>> orb;   ///< per group: the tile's functions (global indices), ascending
+    DeviceLayout layout;                  ///< the tile, in the groups of the set (L for one tile)
+    std::vector<Tensor<double>> select;   ///< per group: size(b) x T, the 0/1 matrix taking the tile's part
+    std::vector<Tensor<double>> place;    ///< per group: T x size(b), the 0/1 matrix putting it back
+    /// the position in the tile of its j-th function in group b
+    long index(mra::FunctionGroup b, long j) const { return long(layout->offset(b)) + j; }
+};
+
+inline DeviceTile device_tile(const DeviceLayout& L, long ntiles, long t, bool spread) {
+    const mra::FunctionGroup nb = L->num_groups();
+    DeviceTile tile;
+    tile.orb.resize(nb);
+    std::vector<mra::size_type> sizes(nb);
+    for (mra::FunctionGroup b = 0; b < nb; ++b) {
+        const long off = long(L->offset(b)), size = long(L->group_size(b));
+        if (spread)
+            for (long o = off + t; o < off + size; o += ntiles) tile.orb[b].push_back(o);
+        else
+            for (long o = off + size * t / ntiles; o < off + size * (t + 1) / ntiles; ++o) tile.orb[b].push_back(o);
+        sizes[b] = mra::size_type(tile.orb[b].size());
+    }
+    tile.layout = (ntiles == 1) ? L : std::make_shared<const mra::FunctionGroupLayout>(sizes, L->procs());
+    tile.select.resize(nb);
+    tile.place.resize(nb);
+    for (mra::FunctionGroup b = 0; b < nb; ++b) {
+        const long off = long(L->offset(b)), size = long(L->group_size(b)), T = long(tile.orb[b].size());
+        tile.select[b] = Tensor<double>(size, T);
+        tile.place[b] = Tensor<double>(T, size);
+        for (long j = 0; j < T; ++j) {
+            tile.select[b](tile.orb[b][j] - off, j) = 1.0;
+            tile.place[b](j, tile.orb[b][j] - off) = 1.0;
+        }
+    }
+    return tile;
+}
+
 /// the function set of a layout: its groups (the functions themselves are not used)
 inline auto make_mrattg_functionset(const DeviceLayout& layout) {
     return mra::make_functionset<mra::Gaussian<double, 3>>(std::const_pointer_cast<mra::FunctionGroupLayout>(layout));
@@ -405,13 +461,15 @@ TTPtr make_truncate(const DeviceFunctionSet& fns, mra::size_type K, double thres
 TTPtr make_gaxpy(double scalarA, double scalarB, const DeviceFunctionSet& fns, mra::size_type K,
                  NodeEdge in1, NodeEdge in2, NodeEdge out, const char* name, bool forward = true);
 TTPtr make_norm(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, VectorEdge result, const char* name);
-/// out_j = sum_i in_i U(i,j), U fixed; on the maps of fns_out
+/// out_j = sum_i in_i U(i,j), U fixed; on the maps of fns_out. With screen_tol > 0, out_j is left
+/// zero at a node where sum_i |U(i,j)| ||in_i|| is at most the truncation tolerance of screen_tol
+/// there (mra::TransformScreening, with the truncate mode and cell width of FunctionDefaults<3>).
 TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& fns_out, mra::size_type K,
                      std::shared_ptr<mra::DenseTensor<double, 2>> U, NodeEdge in, NodeEdge out,
-                     const std::string& name);
-/// out_j = sum_i in_i U(i,j), U arriving on an edge; on the maps of fns_out
+                     const std::string& name, double screen_tol = 0.0);
+/// out_j = sum_i in_i U(i,j), U arriving on an edge; on the maps of fns_out; screen_tol as above
 TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& fns_out, mra::size_type K,
-                     MatrixEdge U, NodeEdge in, NodeEdge out, const std::string& name);
+                     MatrixEdge U, NodeEdge in, NodeEdge out, const std::string& name, double screen_tol = 0.0);
 TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NodeEdge out,
                        const mra::GaussianConvolutionOperator<double, 3>& op, double thresh, int truncate_mode,
                        double cell_min_width, const std::string& name);

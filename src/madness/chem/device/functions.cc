@@ -33,14 +33,101 @@
 /// \brief Device vectors of functions: upload, download, inner products, transform, update.
 
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <malloc.h>
+#include <umpire/ResourceManager.hpp>
 #include "common.h"
+#if defined(MRA_ENABLE_CUDA) || defined(MRA_ENABLE_HIP)
+#include <parsec/utils/zone_malloc.h>
+#endif
 
 #if defined(MRA_ENABLE_CUDA)
 #include <nvtx3/nvToolsExt.h>
 #endif
 
 namespace madness {
+
+static bool memory_report_enabled() {
+    static const bool enabled = std::getenv("MRA_TTG_MEMORY_REPORT") != nullptr;
+    return enabled;
+}
+
+/// the report of device_memory_report; rank < 0: not known (DeviceRange)
+static void memory_report(int rank, const std::string& where) {
+    constexpr double GB = 1024.0 * 1024.0 * 1024.0;
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(2);
+    os << "memory [" << where << "]";
+    if (rank >= 0) os << " rank " << rank;
+    os << ":";
+    // /proc/self/status reports kB
+    {
+        std::ifstream status("/proc/self/status");
+        std::string line;
+        while (std::getline(status, line)) {
+            for (const char* key : {"VmRSS:", "VmHWM:", "RssAnon:", "RssShmem:"}) {
+                if (line.rfind(key, 0) == 0) {
+                    std::istringstream is(line.substr(std::strlen(key)));
+                    double kb = 0;
+                    is >> kb;
+                    os << " " << std::string(key, std::strlen(key) - 1) << " " << kb * 1024.0 / GB;
+                }
+            }
+        }
+    }
+    // glibc: in use (arena blocks and mmapped ones) and free in the arenas (held, not returned)
+    {
+        const struct mallinfo2 mi = mallinfo2();
+        os << " | malloc used " << double(mi.uordblks + mi.hblkhd) / GB << " free " << double(mi.fordblks) / GB
+           << " mmapped " << double(mi.hblkhd) / GB;
+    }
+    os << " GB\n";
+    // Umpire: in use, held from upstream (a pool's actual size), high-water mark
+    auto& rm = umpire::ResourceManager::getInstance();
+    for (const auto& name : rm.getAllocatorNames()) {
+        try {
+            auto a = rm.getAllocator(name);
+            if (a.getActualSize() == 0 && a.getHighWatermark() == 0) continue;
+            os << "    umpire " << name << ": used " << double(a.getCurrentSize()) / GB << " held "
+               << double(a.getActualSize()) / GB << " hwm " << double(a.getHighWatermark()) / GB
+               << " GB, " << a.getAllocationCount() << " allocations\n";
+        } catch (...) {
+        }
+    }
+#if defined(MRA_ENABLE_CUDA) || defined(MRA_ENABLE_HIP)
+    // PaRSEC's device pools: in use (zone allocator) and the cumulative counters of the device:
+    // copies evicted to make room, and the bytes copied in (host to device, device to device) and out
+    // (device to host). Differences between two reports give the traffic in between.
+    for (int d = 0; d < ttg::device::num_devices(); ++d) {
+        const int parsec_id = ttg_parsec::detail::ttg_device_to_parsec_device(
+            ttg::device::Device(d, ttg::device::available_execution_space));
+        auto* gpu = reinterpret_cast<parsec_device_gpu_module_t*>(parsec_mca_device_get(parsec_id));
+        if (gpu == nullptr || gpu->memory == nullptr) continue;
+        const double pool = double(gpu->mem_block_size) * double(gpu->mem_nb_blocks);
+        const double used = double(zone_in_use(gpu->memory));
+        double h2d = 0, d2d = 0;
+        for (std::uint32_t i = 0; i < parsec_nb_devices; ++i) {
+            if (i == 0) h2d += double(gpu->super.data_in_from_device[i]);
+            else d2d += double(gpu->super.data_in_from_device[i]);
+        }
+        os << "    device " << d << ": pool used " << used / GB << " of " << pool / GB << " GB, evictions "
+           << gpu->super.nb_evictions << ", discarded " << gpu->super.nb_discarded << ", in from host "
+           << h2d / GB << " from devices " << d2d / GB << " out to host " << double(gpu->super.data_out_to_host) / GB
+           << " GB\n";
+    }
+#endif
+    std::fputs(os.str().c_str(), stdout);
+    std::fflush(stdout);
+}
+
+void device_memory_report(World& world, const std::string& where) {
+    if (memory_report_enabled()) memory_report(world.rank(), where);
+}
 
 #if defined(MRA_ENABLE_CUDA)
 static nvtxDomainHandle_t scf_nvtx_domain() {
@@ -49,7 +136,7 @@ static nvtxDomainHandle_t scf_nvtx_domain() {
 }
 #endif
 
-DeviceRange::DeviceRange(const char* name) {
+DeviceRange::DeviceRange(const char* name) : name_(name) {
 #if defined(MRA_ENABLE_CUDA)
     nvtxEventAttributes_t attr = {};
     attr.version = NVTX_VERSION;
@@ -68,6 +155,7 @@ DeviceRange::~DeviceRange() {
 #if defined(MRA_ENABLE_CUDA)
     nvtxDomainRangePop(scf_nvtx_domain());
 #endif
+    if (memory_report_enabled()) memory_report(-1, std::string("end of ") + name_);
 }
 
 DeviceFunctions::DeviceFunctions() : pimpl(std::make_unique<Impl>()) {}

@@ -41,6 +41,7 @@
 #include <numeric>
 #include <madness/world/worldmem.h>
 #include <madness/world/ranks_and_hosts.h>
+#include <madness/mra/memory_measurement.h>
 #include <madness.h>
 #include <madness/chem/SCF.h>
 #include <madness/chem/Restart.h>
@@ -2987,12 +2988,14 @@ void SCF::solve_simple(World& world) {
     // local_potential: the device applies the potential (the local part and the exchange)
     const bool local_potential = molecule.parameters.pure_ae() && !xc.is_meta()
                                  && (hf_coeff == 0.0 || !host_exchange);
-    // pairs of orbitals per exchange graph, orbitals per BSH residual graph (0: all in one); by
-    // default estimated to fit device memory
+    // pairs of orbitals per exchange graph, orbitals per BSH residual and V*psi graph (0: all in
+    // one); by default estimated to fit device memory
     const std::size_t exchange_tile = std::getenv("MRA_TTG_EXCHANGE_TILE")
                                       ? std::stoul(std::getenv("MRA_TTG_EXCHANGE_TILE")) : device_exchange_auto_tile;
     const std::size_t bsh_tile = std::getenv("MRA_TTG_BSH_TILE")
                                  ? std::stoul(std::getenv("MRA_TTG_BSH_TILE")) : device_bsh_auto_tile;
+    const std::size_t vpsi_tile = std::getenv("MRA_TTG_VPSI_TILE")
+                                  ? std::stoul(std::getenv("MRA_TTG_VPSI_TILE")) : device_vpsi_auto_tile;
     // orbitals converged for a looser threshold (of the protocol, or of a restart; not an initial
     // guess) are not yet refined for this one, and their products far less: the exchange tiles of
     // this protocol are sized for orbitals device_exchange_unrefined_growth times the size of those
@@ -3063,6 +3066,11 @@ void SCF::solve_simple(World& world) {
         if (world.rank() == 0 and (param.print_level() > 1))
             printf("\nIteration %d at time %.1fs\n\n", iter, wall_time());
 #ifdef HAVE_MRA_TTG
+        if (const char* r = std::getenv("MRA_TTG_MEMORY_REPORT"); r != nullptr) {
+            device_memory_report(world, "iteration " + std::to_string(iter));
+            // 2: also the host functions of MADNESS (FunctionImpls), per host. Collective.
+            if (std::atoi(r) >= 2) MemoryMeasurer::measure_and_print(world);
+        }
         if (resident && iter == 0) {
             START_TIMER(world);
             {
@@ -3135,8 +3143,11 @@ void SCF::solve_simple(World& world) {
                         });
                         g.store(g.transform(psi_rot, scale, n, 0.0, /*block_diagonal=*/true), amo_d);
                         if (kain) {   // the history along, as in the diagonalization: KAIN is per orbital
+                            // not truncated, but screened with trantol (cf. madness::transform): a dense U
+                            // would otherwise make every entry non-zero (allocated) wherever any orbital is
                             for (auto* hist : {&hist_psi, &hist_rneg}) {
-                                for (auto& h : *hist) g.store(g.transform(g.feed(h, false), U, 0.0), h);
+                                for (auto& h : *hist)
+                                    g.store(g.transform(g.feed(h, false), U, 0.0, "transform", trantol), h);
                             }
                         }
                         g.execute();
@@ -3410,37 +3421,23 @@ void SCF::solve_simple(World& world) {
                 }
             }
 
-            // one graph from one feed of psi: V*psi, stored for the residual, and the
-            // potential-energy matrix <V psi|psi> (the kinetic matrix came with the density)
-            // [ttg: multiply_broadcast + compress + matrix_inner]
+            // V*psi, stored for the residual, and the potential-energy matrix <V psi|psi> (the
+            // kinetic matrix came with the density): the products screened with vtol as
+            // apply_potential's mul_sparse, in tiles of the orbitals that bound their device
+            // memory, as the host tiles V*psi at tight thresholds
+            // [ttg: per tile: norm trees + multiply_compressed + compress + gaxpy + truncate + matrix_inner]
             START_TIMER(world);
             const long nmo = amo_d.size();
             tensorT pe;
             {
                 DeviceRange range("V*psi, PE (device)");
-                DeviceGraph g(world, "vpsi_pe");
-                const double thresh = FunctionDefaults<3>::get_thresh();
-                auto psi = g.feed(amo_d, true);
-                // [ttg: gaxpy + truncate] vloc = vlocal + vxc, truncated (vlocal_d already is)
-                auto vloc = g.feed(vlocal_d, false);
-                if (vxc.is_initialized()) vloc = g.gaxpy(1.0, vloc, 1.0, g.load(vxc), thresh);
-                // as apply_potential: Vpsi = vloc psi - c K psi, truncated once
-                auto vpsi = g.apply_local_potential(vloc, psi, hf_coeff != 0.0 ? 0.0 : thresh);
-                DeviceGraph::Result kx_r;
-                if (hf_coeff != 0.0) {
-                    auto kpsi = g.feed(Kpsi_d, false);
-                    kx_r = g.matrix_inner(kpsi, psi);
-                    vpsi = g.gaxpy(1.0, vpsi, -hf_coeff, kpsi, thresh);
-                }
-                g.store(vpsi, Vpsi_d);
-                auto pe_r = g.matrix_inner(vpsi, psi);
-                g.execute();
-                pe = g.get(pe_r);
+                std::vector<double> kx;
+                pe = device_potential(world, amo_d, vlocal_d, vxc, Kpsi_d, hf_coeff, vtol, Vpsi_d, kx, vpsi_tile,
+                                      tile_min_nodes(amo_d));
                 if (hf_coeff != 0.0) {
                     // the exchange energy, as apply_potential (closed shell: twice the alpha part)
-                    const tensorT kx = g.get(kx_r);
                     double exchf = 0.0;
-                    for (long i = 0; i < nmo; ++i) exchf -= 0.5 * kx(i, i) * aocc[i];
+                    for (long i = 0; i < nmo; ++i) exchf -= 0.5 * kx[i] * aocc[i];
                     if (!xc.is_spin_polarized()) exchf *= 2.0;
                     exc += exchf * hf_coeff;
                 }
@@ -3555,9 +3552,12 @@ void SCF::solve_simple(World& world) {
                     return D;
                 });
                 g.store(g.transform(psi_rot, scale, n, 0.0, /*block_diagonal=*/true), amo_d);
-                if (kain) {   // rotate the KAIN history along (cf. rotate_subspace), each entry as psi
+                if (kain) {   // rotate the KAIN history along (cf. rotate_subspace), each entry as psi,
+                              // not truncated, but screened (see the localization rotation)
+                    const double trantol = vtol / std::min(30.0, double(n));
                     for (auto* hist : {&hist_psi, &hist_rneg}) {
-                        for (auto& h : *hist) g.store(g.transform(g.feed(h, false), U, n, 0.0), h);
+                        for (auto& h : *hist)
+                            g.store(g.transform(g.feed(h, false), U, n, 0.0, false, trantol), h);
                     }
                 }
                 g.execute();

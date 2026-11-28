@@ -91,16 +91,18 @@ DeviceGraph::Functions DeviceGraph::combine(const std::vector<double>& c, const 
     return pimpl->add_functions(acc, layout);
 }
 
-DeviceGraph::Functions DeviceGraph::apply_local_potential(const functionT& v, Functions psi, double tol) {
-    return apply_local_potential(load(v), psi, tol);
+DeviceGraph::Functions DeviceGraph::apply_local_potential(const functionT& v, Functions psi, double tol,
+                                                          double screen_tol) {
+    return apply_local_potential(load(v), psi, tol, screen_tol);
 }
 
-DeviceGraph::Functions DeviceGraph::apply_local_potential(Functions v, Functions psi, double tol) {
+DeviceGraph::Functions DeviceGraph::apply_local_potential(Functions v, Functions psi, double tol, double screen_tol) {
     MADNESS_CHECK_THROW(v.size == 1, "DeviceGraph::apply_local_potential: one potential applies to all functions");
-    return multiply(v, psi, tol);
+    return multiply(v, psi, tol, "multiply", screen_tol);
 }
 
-DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double tol, const std::string& name) {
+DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double tol, const std::string& name,
+                                             double screen_tol) {
     using T = double;
     MADNESS_CHECK_THROW(a.size == b.size || a.size == 1, "DeviceGraph::multiply: a must have the size of b, or 1");
     const DeviceLayout layout = pimpl->get(b).layout;
@@ -124,7 +126,18 @@ DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double to
     RecEdge prod_e;
     NodeEdge comp_e;
     static const bool separate_truncate = std::getenv("MRA_TTG_SEPARATE_TRUNCATE") != nullptr;
-    if (mra::get_multiply_compressed_levels() == 2 && !(tol > 0.0 && separate_truncate)) {
+    // the screening of madness::mul_sparse (mulXXveca), MRA_TTG_MULTIPLY_SCREEN=0: none
+    static const bool screen_enabled = [] {
+        const char* e = std::getenv("MRA_TTG_MULTIPLY_SCREEN");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    mra::MultiplyScreening<T> screening;
+    if (screen_tol > 0.0 && screen_enabled) {
+        screening.thresh = screen_tol * MUL_SCREENING_SAFETY;
+        screening.truncate_mode = FunctionDefaults<3>::get_truncate_mode();
+        screening.cell_min_width = FunctionDefaults<3>::get_cell_min_width();
+    }
+    if (mra::get_multiply_compressed_levels() == 2 && !(tol > 0.0 && separate_truncate) && !screening.enabled()) {
         // two levels per multiply task (MRA_TTG_MULTIPLY_LEVELS=2): the product nodes at odd
         // levels stay packed per task and the compression reads them from there
         ttg::Edge<mra::Key<3>, mra::CombinedReconstructedNode<T, 3>> packed_e(name + "-packed");
@@ -142,21 +155,23 @@ DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double to
     // multiplied in compressed form: the factors are not reconstructed for this
     g.add(mra::make_multiply_compressed<T, 3>(pimpl->domain(), make_mrattg_functionset(a_layout), fns, g.functiondata,
                                               g.K, a_e, pimpl->get(b).compressed, prod_e,
-                                              name, device_procmap(layout), device_devicemap(layout)));
+                                              name, device_procmap(layout), device_devicemap(layout), screening));
     add_compress(g.tts, fns, g.K, g.functiondata, prod_e, comp_e, tol, name + "-compress");
     return pimpl->add_functions(comp_e, layout);
 }
 
 namespace {
     /// out_j = sum_i in_i U(i,j) with U fixed or from an edge (at the root of each group, cut to
-    /// it), truncated with tol unless tol == 0
+    /// it), truncated with tol unless tol == 0 and screened with screen_tol (mra::TransformScreening;
+    /// < 0: tol)
     template <typename UT>
     NodeEdge add_transform(MraGraph& g, NodeEdge in, const DeviceLayout& in_layout, const DeviceLayout& out_layout,
-                           UT&& U, double tol, const std::string& name) {
+                           UT&& U, double tol, const std::string& name, double screen_tol = -1.0) {
+        if (screen_tol < 0.0) screen_tol = tol;
         auto fns_out = make_mrattg_functionset(out_layout);
         NodeEdge out_e, trunc_e;
         g.add(device_ops::make_transform(make_mrattg_functionset(in_layout), fns_out, g.K, std::forward<UT>(U), in,
-                                         out_e, name));
+                                         out_e, name, screen_tol));
         if (tol <= 0.0) return out_e;
         g.add(device_ops::make_truncate(fns_out, g.K, tol, FunctionDefaults<3>::get_truncate_mode(),
                                         FunctionDefaults<3>::get_cell_min_width(), out_e, trunc_e, name + "-truncate"));
@@ -234,7 +249,8 @@ namespace {
      * reconcile their trees): this is where the groups' processes exchange functions.
      */
     NodeEdge add_dense_transform(DeviceGraph::Impl& impl, NodeEdge in, const DeviceLayout& layout, MatrixEdge U_full,
-                                 double tol, const std::string& name) {
+                                 double tol, const std::string& name, double screen_tol = -1.0) {
+        if (screen_tol < 0.0) screen_tol = tol;
         auto& g = impl.g;
         const mra::FunctionGroup nb = layout->num_groups();
         MADNESS_CHECK_THROW(long(nb) * nb < 32767, "DeviceGraph::transform: too many pairs of groups");
@@ -260,8 +276,9 @@ namespace {
         MatrixEdge U_p = distribute_blocks(g, U_full, layout, std::size_t(nb) * nb,
                                            [nb](std::size_t q) { return mra::FunctionGroup(q / nb); },
                                            [nb](std::size_t q) { return mra::FunctionGroup(q % nb); }, name);
+        // each of the nb partial results of an output is screened with screen_tol / nb
         g.add(device_ops::make_transform(make_mrattg_functionset(pin), make_mrattg_functionset(pout), g.K, U_p,
-                                         in_p, part, name));
+                                         in_p, part, name, screen_tol / nb));
         // the partial results of all input groups, moved to their output groups and summed
         NodeEdge sum = impl.add_sum_into({{part, pout, [nb](mra::FunctionGroup q) { return int(q % nb); }}}, layout,
                                          name + "-sum");
@@ -274,7 +291,8 @@ namespace {
     }
 }
 
-DeviceGraph::Functions DeviceGraph::transform(Functions in, const Tensor<double>& U, double tol, const std::string& name) {
+DeviceGraph::Functions DeviceGraph::transform(Functions in, const Tensor<double>& U, double tol, const std::string& name,
+                                              double screen_tol) {
     MADNESS_CHECK_THROW(U.dim(0) == long(in.size), "DeviceGraph::transform: U must have in.size rows");
     const DeviceLayout in_layout = pimpl->get(in).layout;
     const DeviceLayout out_layout = transform_layout(in_layout, U.dim(1), "DeviceGraph::transform");
@@ -287,28 +305,30 @@ DeviceGraph::Functions DeviceGraph::transform(Functions in, const Tensor<double>
             if (key.group() != 0) return;
             ttg::send<0>(key, std::move(*device_matrix(*Uh)));
         }, ttg::edges(g.control), ttg::edges(U_full), name + "-U"));
-        return pimpl->add_functions(add_dense_transform(*pimpl, pimpl->get(in).compressed, in_layout, U_full, tol, name),
+        return pimpl->add_functions(add_dense_transform(*pimpl, pimpl->get(in).compressed, in_layout, U_full, tol, name,
+                                                        screen_tol),
                                     out_layout);
     }
     // MRA-TTG cuts U to each group's block (one group: all of it)
     return pimpl->add_functions(add_transform(pimpl->g, pimpl->get(in).compressed, in_layout, out_layout,
-                                              device_matrix(U), tol, name), out_layout);
+                                              device_matrix(U), tol, name, screen_tol), out_layout);
 }
 
-DeviceGraph::Functions DeviceGraph::transform(Functions in, Matrix U, std::size_t M, double tol, bool block_diagonal) {
+DeviceGraph::Functions DeviceGraph::transform(Functions in, Matrix U, std::size_t M, double tol, bool block_diagonal,
+                                              double screen_tol) {
     const DeviceLayout in_layout = pimpl->get(in).layout;
     const DeviceLayout out_layout = transform_layout(in_layout, M, "DeviceGraph::transform");
     MatrixEdge U_e = pimpl->matrix(U);
     if (in_layout->num_groups() > 1 && !block_diagonal) {
         return pimpl->add_functions(add_dense_transform(*pimpl, pimpl->get(in).compressed, in_layout, U_e, tol,
-                                                        "transform"), out_layout);
+                                                        "transform", screen_tol), out_layout);
     }
     if (in_layout->num_groups() > 1) {
         // block-diagonal: each group's root gets its block (checked when it arrives)
         U_e = distribute_diagonal_blocks(pimpl->g, U_e, in_layout, "transform");
     }
     return pimpl->add_functions(add_transform(pimpl->g, pimpl->get(in).compressed, in_layout, out_layout, U_e, tol,
-                                              "transform"), out_layout);
+                                              "transform", screen_tol), out_layout);
 }
 
 NodeEdge DeviceGraph::Impl::add_sum_into(const std::vector<SumSource>& sources, const DeviceLayout& out,

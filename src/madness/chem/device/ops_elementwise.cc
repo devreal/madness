@@ -53,17 +53,36 @@ TTPtr make_norm(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, Vec
     return mra::make_norm(fns, K, in, result, name, device_procmap(fns), device_devicemap(fns));
 }
 
-TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& fns_out, mra::size_type K,
-                     std::shared_ptr<mra::DenseTensor<double, 2>> U, NodeEdge in, NodeEdge out,
-                     const std::string& name) {
-    return mra::make_transform<double, 3>(fns_in, fns_out, K, std::move(U), in, out, name, device_procmap(fns_out),
-                                          device_devicemap(fns_out));
+namespace {
+    /// MRA_TTG_TRANSFORM_SCREEN scales the screening tolerance (default 1; 0 disables screening)
+    double transform_screen_factor() {
+        static const double f = [] {
+            const char* v = std::getenv("MRA_TTG_TRANSFORM_SCREEN");
+            return v ? std::atof(v) : 1.0;
+        }();
+        return f;
+    }
+
+    mra::TransformScreening<double> transform_screening(double screen_tol) {
+        mra::TransformScreening<double> s;
+        s.thresh = screen_tol * transform_screen_factor();
+        s.truncate_mode = FunctionDefaults<3>::get_truncate_mode();
+        s.cell_min_width = FunctionDefaults<3>::get_cell_min_width();
+        return s;
+    }
 }
 
 TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& fns_out, mra::size_type K,
-                     MatrixEdge U, NodeEdge in, NodeEdge out, const std::string& name) {
+                     std::shared_ptr<mra::DenseTensor<double, 2>> U, NodeEdge in, NodeEdge out,
+                     const std::string& name, double screen_tol) {
+    return mra::make_transform<double, 3>(fns_in, fns_out, K, std::move(U), in, out, name, device_procmap(fns_out),
+                                          device_devicemap(fns_out), transform_screening(screen_tol));
+}
+
+TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& fns_out, mra::size_type K,
+                     MatrixEdge U, NodeEdge in, NodeEdge out, const std::string& name, double screen_tol) {
     return mra::make_transform<double, 3>(fns_in, fns_out, K, U, in, out, name, device_procmap(fns_out),
-                                          device_devicemap(fns_out));
+                                          device_devicemap(fns_out), transform_screening(screen_tol));
 }
 
 } // namespace device_ops
