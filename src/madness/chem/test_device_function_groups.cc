@@ -142,6 +142,7 @@ int run(World& world, const std::map<std::string, std::string>& args) {
     vecfuncT rneg_one;        // the BSH residual with one group, and its norms
     vecfuncT K_one;           // the exchange with one group
     std::vector<double> rnorm_one;
+    std::vector<vecfuncT> rneg_full_one(2);   // with a Fock matrix that couples all orbitals, per tiling
     for (int nb : {1, 2, 3}) {
         if (nb > N) continue;
         set_device_function_groups(nb);
@@ -234,6 +235,26 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             check(world, rel_diff(world, rneg_one, r_d, like) < tol, tag + "BSH residual, against one group",
                   rel_diff(world, rneg_one, r_d, like), tol);
             check(world, dn < tol, tag + "BSH residual norms, against one group", dn, tol);
+        }
+
+        // the BSH residual with a Fock matrix that couples orbitals of different groups (localized
+        // orbitals), in one tile and in tiles of 2; against one group
+        for (int k = 0; k < 2; ++k) {
+            const std::size_t tile = (k == 0) ? 0 : 2;
+            tensorT eps(N), fockp(N, N);
+            for (long i = 0; i < N; ++i) {
+                eps(i) = -0.4 - 0.3 * i;
+                for (long j = 0; j < N; ++j) fockp(i, j) = (i == j) ? 0.05 * i : 0.02 / (1.0 + std::abs(i - j));
+            }
+            CalculationParameters param;
+            DeviceFunctions Vpsi_u = device_upload(world, Vpsi);
+            std::vector<double> rnorm;
+            DeviceFunctions r_d = device_bsh_residual(world, psi_d, Vpsi_u, fockp, eps, param, rnorm, nullptr, tile);
+            if (nb == 1) rneg_full_one[k] = device_download(world, r_d, like);
+            const std::string what = tag + "BSH residual, Fock coupling the groups, " +
+                                     (tile == 0 ? std::string("one tile") : "tiles of " + std::to_string(tile));
+            check(world, rel_diff(world, rneg_full_one[k], r_d, like) < tol, what + ", against one group",
+                  rel_diff(world, rneg_full_one[k], r_d, like), tol);
         }
 
         // the exchange K psi_i = sum_j psi_j G(psi_j psi_i): blocks of two groups each on one
@@ -397,6 +418,26 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             const Tensor<double> S = matrix_inner(world, psi, psi);
             check(world, rel_diff(world, transform(world, psi, S), s_d, like) < tol,
                   tag + "transform by a U decided from all groups", rel_diff(world, transform(world, psi, S), s_d, like), tol);
+
+            // as SCF::solve_simple rotates the orbitals: truncated at thresh, the input fed without
+            // keep, normalized by a decision and stored back into the same vector
+            vecfuncT ref = transform(world, psi, U);
+            truncate(world, ref, thresh);
+            normalize(world, ref);
+            DeviceFunctions r_d = device_upload(world, psi);
+            {
+                DeviceGraph g(world);
+                auto rot = g.transform(g.feed(r_d, false), U, thresh);
+                auto scale = g.decide(g.norms(rot), [](const Tensor<double>& norms) {
+                    Tensor<double> D(norms.dim(0), norms.dim(0));
+                    for (long i = 0; i < norms.dim(0); ++i) D(i, i) = 1.0 / norms(i);
+                    return D;
+                });
+                g.store(g.transform(rot, scale, N, 0.0, /*block_diagonal=*/true), r_d);
+                g.execute();
+            }
+            check(world, rel_diff(world, ref, r_d, like) < 10 * thresh, tag + "rotation as in the SCF (truncated, normalized, in place)",
+                  rel_diff(world, ref, r_d, like), 10 * thresh);
         }
 
         // concatenation combines groups: not supported yet
@@ -442,6 +483,8 @@ int run(World& world, const std::map<std::string, std::string>& args) {
 
 int main(int argc, char** argv) {
     mra::initialize(argc, argv, -1);
+    // the device-kernel batch size of MRA-TTG (<= 1 disables batching), as in moldft
+    if (const char* bs = std::getenv("MRA_TTG_BATCH_SIZE")) mra::set_batch_size(std::stoul(bs));
     int rc = 0;
     {
         World& world = World::get_default();

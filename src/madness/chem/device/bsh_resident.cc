@@ -50,24 +50,36 @@ namespace madness {
 ///   Vpsi'_t = -2 Vpsi_t + 2 psi fockp(:, t),   rneg_t = G_t(Vpsi'_t) - psi_t
 /// with Vpsi_t, psi_t selected by 0/1 matrices, and places rneg_t into rneg (a transform to the N
 /// functions, the others empty, summed with the tiles so far).
+///
+/// A Fock matrix that couples orbitals of different groups (localized orbitals) cannot be applied
+/// per group in the tiles: then Vpsi' = -2 Vpsi + 2 psi fockp is formed first for all orbitals, by
+/// a transform across the groups, into Vpsi (which is consumed anyway), and the tiles select it.
 DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFunctions& Vpsi,
                                     const Tensor<double>& fockp, const tensorT& eps,
                                     const CalculationParameters& param, std::vector<double>& rnorm,
                                     DeviceOperatorCache* cache, std::size_t tile) {
     const long N = long(psi.size());
-    // in the orbitals' groups: each group is computed by its process group; the Fock matrix must
-    // be block-diagonal in the groups (canonical orbitals: diagonal)
+    // in the orbitals' groups: each group is computed by its processes
     const DeviceLayout L = layout_of(psi);
     MADNESS_CHECK_THROW(same_groups(*L, *layout_of(Vpsi)), "device_bsh_residual: psi and Vpsi in different groups");
     const mra::FunctionGroup nb = L->num_groups();
     const auto off = [&](mra::FunctionGroup b) { return long(L->offset(b)); };
     const auto size = [&](mra::FunctionGroup b) { return long(L->group_size(b)); };
-    for (mra::FunctionGroup b = 0; b < nb; ++b)
-        for (long i = 0; i < N; ++i) {
+    bool coupled = false;   // whether fockp couples orbitals of different groups
+    for (mra::FunctionGroup b = 0; b < nb && !coupled; ++b)
+        for (long i = 0; i < N && !coupled; ++i) {
             if (i >= off(b) && i < off(b) + size(b)) continue;
-            for (long j = off(b); j < off(b) + size(b); ++j)
-                device_check(fockp(i, j) == 0.0, "device_bsh_residual: the Fock matrix couples orbitals of different groups");
+            for (long j = off(b); j < off(b) + size(b) && !coupled; ++j) coupled = (fockp(i, j) != 0.0);
         }
+    if (coupled) {
+        // [ttg: transform across the groups + gaxpy] Vpsi' = -2 Vpsi + 2 psi fockp, into Vpsi
+        DeviceGraph g(world, "bsh_fock_psi");
+        auto p = g.feed(psi, true);
+        auto v = g.feed(Vpsi, false);
+        auto fp = g.transform(p, 2.0 * fockp, 0.0, "fock_psi");
+        g.store(g.gaxpy(-2.0, v, 1.0, fp, 0.0), Vpsi);
+        g.execute();
+    }
     const double thresh = FunctionDefaults<3>::get_thresh();
     std::vector<poperatorT> ops = SCF::make_bsh_operators(world, eps, param);
 
@@ -124,9 +136,8 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
         auto p = g.feed(psi, true);
         auto v = g.feed(Vpsi, !last);   // consumed by the last tile
         // [ttg: transform (+ transform) + gaxpy] Vpsi'_t = -2 Vpsi_t + 2 psi fockp(:, t)
-        auto fp = g.transform(p, F, LT, 0.0, "fock_psi");
         auto vt = (ntiles == 1) ? v : g.transform(v, Sel, LT, 0.0, "Vpsi_tile");
-        auto vp = g.gaxpy(-2.0, vt, 1.0, fp, 0.0);
+        auto vp = coupled ? vt : g.gaxpy(-2.0, vt, 1.0, g.transform(p, F, LT, 0.0, "fock_psi"), 0.0);
         // [ttg: nonstandard + convolution + compress/truncate] one BSH operator per orbital
         auto conv = g.convolution(tops, vp, thresh, cache);
         // -r = new psi - psi. Not psi - new psi: gaxpy forwards an operand with scalar 1 unchanged
