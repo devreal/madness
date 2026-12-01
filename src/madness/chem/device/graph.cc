@@ -56,9 +56,9 @@ void DeviceGraph::store(Functions f, DeviceFunctions& v) {
 }
 
 namespace {
-    /// The parts of a reduction arriving at the roots of the batches of a set, or of its pairs
-    /// of batches (`arrivals` in all), gathered at the root of batch 0. Each part travels as it
-    /// is, tagged with its batch ([batch, size, values...]); the input reducer of the gather task
+    /// The parts of a reduction arriving at the roots of the groups of a set, or of its pairs
+    /// of groups (`arrivals` in all), gathered at the root of group 0. Each part travels as it
+    /// is, tagged with its group ([group, size, values...]); the input reducer of the gather task
     /// concatenates them, and `assemble` builds the whole result from the list.
     template <std::size_t R>
     ttg::Edge<mra::Key<3>, mra::DenseTensor<double, R>>
@@ -68,9 +68,9 @@ namespace {
         ttg::Edge<mra::Key<3>, mra::DenseTensor<double, R>> out;
         g.add(ttg::make_tt([](const mra::Key<3>& key, const mra::DenseTensor<double, R>& part) {
             const double* p = part.current_view().data();
-            std::vector<double> t{double(key.batch()), double(part.size())};
+            std::vector<double> t{double(key.group()), double(part.size())};
             t.insert(t.end(), p, p + part.size());
-            ttg::send<0>(mra::Key<3>(mra::Batch(0), mra::Level(0)), std::move(t));
+            ttg::send<0>(mra::Key<3>(mra::FunctionGroup(0), mra::Level(0)), std::move(t));
         }, ttg::edges(in), ttg::edges(tagged), "gather-tag"));
         auto gather = ttg::make_tt([assemble](const mra::Key<3>& key, std::vector<double>&& parts) {
             ttg::send<0>(key, assemble(parts));
@@ -82,11 +82,11 @@ namespace {
         return out;
     }
 
-    /// f(batch, values) for each part of a list gathered by add_gather
+    /// f(group, values) for each part of a list gathered by add_gather
     void for_each_part(const std::vector<double>& parts, auto&& f) {
         for (std::size_t i = 0; i + 1 < parts.size();) {
             const std::size_t n = std::size_t(parts[i + 1]);
-            f(mra::Batch(parts[i]), parts.data() + i + 2);
+            f(mra::FunctionGroup(parts[i]), parts.data() + i + 2);
             i += 2 + n;
         }
     }
@@ -96,12 +96,12 @@ DeviceGraph::Matrix DeviceGraph::decide(Result r, Decision f) {
     MADNESS_CHECK_THROW(r.id >= 0 && r.id < int(pimpl->results.size()), "DeviceGraph: invalid result handle");
     Impl::Res& res = *pimpl->results[r.id];
     if (res.matrix && res.arrivals > 1) {
-        // the blocks of the pairs of batches, placed into the whole matrix at the root of batch 0
+        // the blocks of the pairs of groups, placed into the whole matrix at the root of group 0
         const long rows = res.value.dim(0), cols = res.value.dim(1);
         auto place = res.place;
         auto gathered = add_gather<2>(pimpl->g, *res.matrix, res.arrivals, [place, rows, cols](const std::vector<double>& parts) {
             Tensor<double> w(rows, cols);
-            for_each_part(parts, [&](mra::Batch b, const double* d) { place(mra::Key<3>(b, mra::Level(0)), d, w, 1.0); });
+            for_each_part(parts, [&](mra::FunctionGroup b, const double* d) { place(mra::Key<3>(b, mra::Level(0)), d, w, 1.0); });
             mra::DenseTensor<double, 2> m(std::array<mra::size_type, 2>{mra::size_type(rows), mra::size_type(cols)});
             std::copy(w.ptr(), w.ptr() + w.size(), m.buffer().host_ptr());
             return m;
@@ -109,16 +109,16 @@ DeviceGraph::Matrix DeviceGraph::decide(Result r, Decision f) {
         return pimpl->add_decision(gathered, rows, cols, std::move(f));
     }
     if (res.matrix) return pimpl->add_decision(*res.matrix, res.value.dim(0), res.value.dim(1), std::move(f));
-    if (res.vector && res.layout && res.layout->num_batches() > 1) {
-        // the batches' parts, placed into the whole vector at the root of batch 0
+    if (res.vector && res.layout && res.layout->num_groups() > 1) {
+        // the groups' parts, placed into the whole vector at the root of group 0
         const DeviceLayout layout = res.layout;
         const long n = res.value.dim(0);
-        auto gathered = add_gather<1>(pimpl->g, *res.vector, layout->num_batches(), [layout, n](const std::vector<double>& parts) {
+        auto gathered = add_gather<1>(pimpl->g, *res.vector, layout->num_groups(), [layout, n](const std::vector<double>& parts) {
             mra::DenseTensor<double, 1> v{mra::size_type(n)};
             double* p = v.buffer().host_ptr();
             std::fill(p, p + n, 0.0);
-            for_each_part(parts, [&](mra::Batch b, const double* d) {
-                std::copy(d, d + layout->batch_size(b), p + layout->offset(b));
+            for_each_part(parts, [&](mra::FunctionGroup b, const double* d) {
+                std::copy(d, d + layout->group_size(b), p + layout->offset(b));
             });
             return v;
         });

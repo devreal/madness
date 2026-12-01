@@ -47,7 +47,7 @@ void device_apply_local_potential(World& world, const functionT& v, DeviceFuncti
 }
 
 /// sum_i occ_i psi_i^2 (cf. SCF::make_density), compressed: one function, on all processes.
-/// With the orbitals in several batches, each batch's group forms its partial density
+/// With the orbitals in several groups, each group's processes forms its partial density
 /// sum_{i in b} occ_i psi_i^2, and the partial densities are summed into one function (one
 /// function's worth of nodes moving from each group).
 DeviceGraph::Functions DeviceGraph::density(Functions psi, const tensorT& occ) {
@@ -56,7 +56,7 @@ DeviceGraph::Functions DeviceGraph::density(Functions psi, const tensorT& occ) {
     const mra::size_type N = psi.size;
     MADNESS_CHECK_THROW(occ.size() >= long(N), "DeviceGraph::density: an occupation for every function");
     const DeviceLayout layout = pimpl->get(psi).layout;
-    const mra::Batch nb = layout->num_batches();
+    const mra::FunctionGroup nb = layout->num_groups();
     auto fns = make_mrattg_functionset(layout);
     NodeEdge sq_c_e, rho_e;
     RecEdge sq_e;
@@ -64,19 +64,19 @@ DeviceGraph::Functions DeviceGraph::density(Functions psi, const tensorT& occ) {
     g.add(mra::make_square_compressed<T, 3>(pimpl->domain(), fns, g.functiondata, g.K, pimpl->get(psi).compressed,
                                             sq_e, "psi^2", device_procmap(fns), device_devicemap(fns)));
     g.add(device_ops::make_compress(fns, g.K, false, g.functiondata, sq_e, sq_c_e, "compress_psi^2"));
-    // the occupations as one column per batch: block-diagonal in the batches, one function each
+    // the occupations as one column per group: block-diagonal in the groups, one function each
     Tensor<double> w(static_cast<long>(N), static_cast<long>(nb));
-    for (mra::Batch b = 0; b < nb; ++b)
-        for (mra::size_type l = 0; l < layout->batch_size(b); ++l) w(layout->global_index(b, l), b) = occ[layout->global_index(b, l)];
-    const DeviceLayout parts = std::make_shared<const mra::BatchLayout>(
-                                 std::vector<mra::size_type>(nb, 1), layout->groups());
+    for (mra::FunctionGroup b = 0; b < nb; ++b)
+        for (mra::size_type l = 0; l < layout->group_size(b); ++l) w(layout->global_index(b, l), b) = occ[layout->global_index(b, l)];
+    const DeviceLayout parts = std::make_shared<const mra::FunctionGroupLayout>(
+                                 std::vector<mra::size_type>(nb, 1), layout->procs());
     auto fns_parts = make_mrattg_functionset(parts);
     // on the maps of fns_parts: the groups of fns
     g.add(device_ops::make_transform(fns, fns_parts, g.K, device_matrix(w), sq_c_e, rho_e, "sum_occ"));
-    if (nb == 1) return pimpl->add_functions(rho_e, one_batch(1));
+    if (nb == 1) return pimpl->add_functions(rho_e, one_group(1));
     // the partial densities summed into one function on all processes
-    const DeviceLayout one = one_batch(1);
-    NodeEdge sum = pimpl->add_sum_into({{rho_e, parts, [](mra::Batch) { return 0; }}}, one, "rho-sum");
+    const DeviceLayout one = one_group(1);
+    NodeEdge sum = pimpl->add_sum_into({{rho_e, parts, [](mra::FunctionGroup) { return 0; }}}, one, "rho-sum");
     return pimpl->add_functions(sum, one);
 }
 

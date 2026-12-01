@@ -75,7 +75,7 @@ DeviceGraph::Functions DeviceGraph::convolution(const poperatorT& op, Functions 
         for (auto& [hop, d] : cache->ops) if (hop == op) dop = d;
     }
     if (!dop) {
-        // one operator for all N functions (per batch: every function of the set)
+        // one operator for all N functions (per group: every function of the set)
         dop = std::make_shared<mra::GaussianConvolutionOperator<double, 3>>(op);
         if (cache) cache->ops.emplace_back(op, dop);
     }

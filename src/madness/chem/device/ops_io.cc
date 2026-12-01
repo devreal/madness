@@ -45,7 +45,7 @@ TTPtr make_feed(DeviceFunctions& v, ttg::Edge<mra::Key<3>, void>& control, NodeE
 
 TTPtr make_store(DeviceFunctions& v, NodeEdge& in, mra::size_type N, const std::string& name,
                  const DeviceLayout& layout) {
-    const DeviceLayout l = layout ? layout : one_batch(N);
+    const DeviceLayout l = layout ? layout : one_group(N);
     return fv(v).make_store(in, N, name, device_procmap(l), device_devicemap(l), layout);
 }
 

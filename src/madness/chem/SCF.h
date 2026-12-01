@@ -219,9 +219,9 @@ public:
     bool validate_mra_ttg = false;
     bool use_solve_simple = false;   ///< run solve_simple instead of solve (--solve-simple)
     bool mrattg_resident = false;    ///< solve_simple keeps the orbitals on MRA-TTG (--mra-ttg-resident)
-    /// the batches the orbitals are split into on MRA-TTG, each on its own group of processes
-    /// (--mra-ttg-batches=N; 0: as set before, by default MRA_TTG_ORBITAL_BATCHES or 1)
-    int mrattg_batches = 0;
+    /// the groups the orbitals are split into on MRA-TTG, each on its own processes
+    /// (--mra-ttg-function-groups=N; 0: as set before, by default MRA_TTG_FUNCTION_GROUPS or 1)
+    int mrattg_function_groups = 0;
     /// debugging aid: the directory the dot (GraphViz) description of every MRA-TTG graph is
     /// written into before it executes (--mra-ttg-dot=dir; empty: as set before, by MRA_TTG_DOT)
     std::string mrattg_dot_dir;
@@ -291,9 +291,9 @@ public:
         if (parser.key_exists("mra-ttg-resident")) {
             mrattg_resident = true;
         }
-        if (parser.key_exists("mra-ttg-batches")) {
-            mrattg_batches = std::stoi(parser.value("mra-ttg-batches"));
-            MADNESS_CHECK_THROW(mrattg_batches >= 1, "--mra-ttg-batches: need at least one batch");
+        if (parser.key_exists("mra-ttg-function-groups")) {
+            mrattg_function_groups = std::stoi(parser.value("mra-ttg-function-groups"));
+            MADNESS_CHECK_THROW(mrattg_function_groups >= 1, "--mra-ttg-function-groups: need at least one group");
         }
         if (parser.key_exists("mra-ttg-dot")) {
             mrattg_dot_dir = parser.value("mra-ttg-dot");

@@ -104,7 +104,7 @@ void load_compressed_mrattg(const vecfuncT& f, const DeviceFunctionSet& fns, mra
                             ttg::Edge<mra::Key<3>, void>& control, NodeEdge& out,
                             std::vector<TTPtr>& tts, const std::string& name) {
     const auto state = f.front().get_impl()->get_tree_state();
-    const DeviceLayout layout(fns->batchman());
+    const DeviceLayout layout(fns->groupman());
     if (state == madness::TreeState::reconstructed) {
         RecEdge reconstructed;
         tts.push_back(device_ops::make_vmra_load(f, control, reconstructed, "load_" + name, layout));

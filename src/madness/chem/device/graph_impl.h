@@ -55,7 +55,7 @@ struct DeviceGraph::Impl {
     /// the instances of an operation in this graph batch their device tasks together
     mra::BatchGroup concat_group, inner_group;
 
-    /// a set of functions: compressed nodes, in the batches of layout
+    /// a set of functions: compressed nodes, in the groups of layout
     struct Fn {
         NodeEdge compressed;
         std::size_t N;
@@ -69,9 +69,9 @@ struct DeviceGraph::Impl {
         std::mutex m;
         std::optional<MatrixEdge> matrix;
         std::optional<VectorEdge> vector;
-        /// the batches the reduction arrives in, at the root of each (vectors: norms, inner)
+        /// the groups the reduction arrives in, at the root of each (vectors: norms, inner)
         DeviceLayout layout;
-        /// matrices: the number of blocks that arrive (one per pair of batches, and reduction),
+        /// matrices: the number of blocks that arrive (one per pair of groups, and reduction),
         /// and where a block arriving at the root of a pair goes in the whole matrix
         int arrivals = 0;
         std::function<void(const mra::Key<3>&, const double*, Tensor<double>&, double)> place;
@@ -99,8 +99,8 @@ struct DeviceGraph::Impl {
         return Functions{int(fns.size()) - 1, layout->num_functions()};
     }
 
-    /// N functions in one batch
-    Functions add_functions(NodeEdge e, std::size_t N) { return add_functions(e, one_batch(N)); }
+    /// N functions in one group
+    Functions add_functions(NodeEdge e, std::size_t N) { return add_functions(e, one_group(N)); }
 
     Fn& get(Functions f) {
         MADNESS_CHECK_THROW(f.id >= 0 && f.id < int(fns.size()), "DeviceGraph: invalid functions handle");
@@ -119,19 +119,19 @@ struct DeviceGraph::Impl {
     void add_matrix_sink(MatrixEdge e, Res& r, double fac, const std::string& name);
 
     /// <a_i|b_j> into r (scaled by fac and accumulated; same: a and b are the same set). With
-    /// sets in several batches, block (ba, bb) is computed by the group of one of the batches,
+    /// sets in several groups, block (ba, bb) is computed by the processes of one of the groups,
     /// to which the other one's nodes are sent (graph_reduce.cc). Returns the edge of the blocks.
     MatrixEdge add_matrix_inner(NodeEdge a, const DeviceLayout& la, NodeEdge b, const DeviceLayout& lb, bool same,
                                 Res& r, double fac, const std::string& name);
 
-    /// a set whose batches are summed into batches of another (add_sum_into): batch b of the set
-    /// goes to batch target(b) (-1: dropped)
+    /// a set whose groups are summed into groups of another (add_sum_into): group b of the set
+    /// goes to group target(b) (-1: dropped)
     struct SumSource {
         NodeEdge e;
         DeviceLayout layout;
-        std::function<int(mra::Batch)> target;
+        std::function<int(mra::FunctionGroup)> target;
     };
-    /// batch c of `out` = the sum of the batches of the sources whose target is c (each batch of
+    /// group c of `out` = the sum of the groups of the sources whose target is c (each group of
     /// out at least one): summed in pairs, level by level, on the group of c (graph_ops.cc)
     NodeEdge add_sum_into(const std::vector<SumSource>& sources, const DeviceLayout& out, const std::string& name);
 

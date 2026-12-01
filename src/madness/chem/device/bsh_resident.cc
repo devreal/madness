@@ -42,10 +42,10 @@ namespace madness {
 /// i.e., the negative of the residual r = psi - new psi. psi is kept, Vpsi is consumed.
 ///
 /// The orbitals are processed in tiles, one graph each, which bounds the device memory of the
-/// convolution. A tile is a part of every batch of the orbitals (as many parts of each batch as
-/// there are tiles), so that it is in the batches of the orbitals, smaller: the transforms select
-/// its parts within each batch, without communication. A part is every ntiles-th orbital of the
-/// batch (device_spread_tiles: a tile of neighboring localized orbitals would lie on a few devices)
+/// convolution. A tile is a part of every group of the orbitals (as many parts of each group as
+/// there are tiles), so that it is in the groups of the orbitals, smaller: the transforms select
+/// its parts within each group, without communication. A part is every ntiles-th orbital of the
+/// group (device_spread_tiles: a tile of neighboring localized orbitals would lie on a few devices)
 /// or a contiguous range. A tile computes
 ///   Vpsi'_t = -2 Vpsi_t + 2 psi fockp(:, t),   rneg_t = G_t(Vpsi'_t) - psi_t
 /// with Vpsi_t, psi_t selected by 0/1 matrices, and places rneg_t into rneg (a transform to the N
@@ -55,27 +55,27 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
                                     const CalculationParameters& param, std::vector<double>& rnorm,
                                     DeviceOperatorCache* cache, std::size_t tile) {
     const long N = long(psi.size());
-    // in the orbitals' batches: each batch is computed by its process group; the Fock matrix must
-    // be block-diagonal in the batches (canonical orbitals: diagonal)
+    // in the orbitals' groups: each group is computed by its process group; the Fock matrix must
+    // be block-diagonal in the groups (canonical orbitals: diagonal)
     const DeviceLayout L = layout_of(psi);
-    MADNESS_CHECK_THROW(same_batches(*L, *layout_of(Vpsi)), "device_bsh_residual: psi and Vpsi in different batches");
-    const mra::Batch nb = L->num_batches();
-    const auto off = [&](mra::Batch b) { return long(L->offset(b)); };
-    const auto size = [&](mra::Batch b) { return long(L->batch_size(b)); };
-    for (mra::Batch b = 0; b < nb; ++b)
+    MADNESS_CHECK_THROW(same_groups(*L, *layout_of(Vpsi)), "device_bsh_residual: psi and Vpsi in different groups");
+    const mra::FunctionGroup nb = L->num_groups();
+    const auto off = [&](mra::FunctionGroup b) { return long(L->offset(b)); };
+    const auto size = [&](mra::FunctionGroup b) { return long(L->group_size(b)); };
+    for (mra::FunctionGroup b = 0; b < nb; ++b)
         for (long i = 0; i < N; ++i) {
             if (i >= off(b) && i < off(b) + size(b)) continue;
             for (long j = off(b); j < off(b) + size(b); ++j)
-                device_check(fockp(i, j) == 0.0, "device_bsh_residual: the Fock matrix couples orbitals of different batches");
+                device_check(fockp(i, j) == 0.0, "device_bsh_residual: the Fock matrix couples orbitals of different groups");
         }
     const double thresh = FunctionDefaults<3>::get_thresh();
     std::vector<poperatorT> ops = SCF::make_bsh_operators(world, eps, param);
 
     if (tile == device_bsh_auto_tile) tile = device_bsh_tile(world, Vpsi);
-    // tiles: every batch in as many parts, so none is smaller than the smallest batch
-    long min_batch = N;
-    for (mra::Batch b = 0; b < nb; ++b) min_batch = std::min(min_batch, size(b));
-    const long ntiles = (tile == 0) ? 1 : std::clamp<long>((N + long(tile) - 1) / long(tile), 1, std::max<long>(min_batch, 1));
+    // tiles: every group in as many parts, so none is smaller than the smallest group
+    long min_group = N;
+    for (mra::FunctionGroup b = 0; b < nb; ++b) min_group = std::min(min_group, size(b));
+    const long ntiles = (tile == 0) ? 1 : std::clamp<long>((N + long(tile) - 1) / long(tile), 1, std::max<long>(min_group, 1));
 
     DeviceOperatorCache local_cache;
     if (!cache) cache = &local_cache;
@@ -91,10 +91,10 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
     rnorm.assign(N, 0.0);
     for (long t = 0; t < ntiles; ++t) {
         const bool last = (t == ntiles - 1);
-        // the orbitals of the tile in each batch b, ascending
+        // the orbitals of the tile in each group b, ascending
         std::vector<std::vector<long>> orb(nb);
         std::vector<mra::size_type> sizes(nb);
-        for (mra::Batch b = 0; b < nb; ++b) {
+        for (mra::FunctionGroup b = 0; b < nb; ++b) {
             if (spread)
                 for (long o = off(b) + t; o < off(b) + size(b); o += ntiles) orb[b].push_back(o);
             else
@@ -102,11 +102,11 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
                     orb[b].push_back(o);
             sizes[b] = mra::size_type(orb[b].size());
         }
-        // the tile in the batches of the orbitals: on their process groups
-        const DeviceLayout LT = (ntiles == 1) ? L : std::make_shared<const mra::BatchLayout>(sizes, L->groups());
+        // the tile in the groups of the orbitals: on their process groups
+        const DeviceLayout LT = (ntiles == 1) ? L : std::make_shared<const mra::FunctionGroupLayout>(sizes, L->procs());
         std::vector<Tensor<double>> F(nb), Sel(nb), Place(nb);
         std::vector<poperatorT> tops;
-        for (mra::Batch b = 0; b < nb; ++b) {
+        for (mra::FunctionGroup b = 0; b < nb; ++b) {
             const long T = long(orb[b].size());
             F[b] = Tensor<double>(size(b), T);
             Sel[b] = Tensor<double>(size(b), T);
@@ -145,8 +145,8 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
             g.store(g.sum_into(parts, L, "r"), r);
         }
         g.execute();
-        const Tensor<double> n = g.get(norms);   // per batch, at its offset in the tile
-        for (mra::Batch b = 0; b < nb; ++b)
+        const Tensor<double> n = g.get(norms);   // per group, at its offset in the tile
+        for (mra::FunctionGroup b = 0; b < nb; ++b)
             for (long j = 0; j < long(orb[b].size()); ++j) rnorm[orb[b][j]] = n(long(LT->offset(b)) + j);
     }
     check_device_tree(r, "device_bsh_residual");

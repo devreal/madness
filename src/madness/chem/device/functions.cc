@@ -92,13 +92,13 @@ int device_count(World& world) {
     return n;
 }
 
-void set_device_orbital_batches(int nbatch) {
-    MADNESS_CHECK_THROW(nbatch >= 1 && nbatch <= std::numeric_limits<mra::Batch>::max(),
-                        "set_device_orbital_batches: between 1 and 32767 batches");
-    device_orbital_batches_ref() = mra::Batch(nbatch);
+void set_device_function_groups(int ngroup) {
+    MADNESS_CHECK_THROW(ngroup >= 1 && ngroup <= std::numeric_limits<mra::FunctionGroup>::max(),
+                        "set_device_function_groups: between 1 and 32767 groups");
+    device_function_groups_ref() = mra::FunctionGroup(ngroup);
 }
 
-int device_orbital_batches() { return device_orbital_batches_ref(); }
+int device_function_groups() { return device_function_groups_ref(); }
 
 void set_device_dot_dir(const std::string& dir) { device_dot_dir_ref() = dir; }
 
@@ -106,7 +106,7 @@ void device_add_lb_cost(LoadBalanceDeux<3>& lb, DeviceFunctions& v) {
     constexpr int nchild = mra::Key<3>::num_children();
     const DeviceLayout layout = layout_of(v);
     fv(v).for_each_local_node([&](const mra::Key<3>& key, const auto& node) {
-        const int N = int(layout->batch_size(key.batch()));   // the functions of the node's batch
+        const int N = int(layout->group_size(key.group()));   // the functions of the node's group
         // the functions with children here, and per child those of them for which it is a leaf
         long interior = 0;
         std::array<long, nchild> leafs{};
@@ -137,7 +137,7 @@ double device_add_exchange_lb_cost(LoadBalanceDeux<3>& lb, DeviceFunctions& v, d
     const auto pairs = [](long n) { return 0.5 * double(n) * double(n + 1); };
     double added = 0.0;
     fv(v).for_each_local_node([&](const mra::Key<3>& key, const auto& node) {
-        const int N = int(layout->batch_size(key.batch()));
+        const int N = int(layout->group_size(key.group()));
         long interior = 0;
         std::array<long, nchild> leafs{};
         for (int i = 0; i < N; ++i) {
@@ -166,7 +166,7 @@ DeviceFunctions device_upload(World& world, const vecfuncT& f) {
     g.name = "upload";
     NodeEdge e;
     DeviceFunctions d;
-    // orbitals (or functions of them) in the orbitals' batches; a single function (a potential) on all processes
+    // orbitals (or functions of them) in the orbitals' groups; a single function (a potential) on all processes
     const DeviceLayout layout = device_orbital_layout(f.size());
     load_compressed_mrattg(f, make_mrattg_functionset(layout), g.K, g.functiondata, g.control, e, g.tts, "upload");
     g.add(device_ops::make_store(d, e, f.size(), "upload_store", layout));
@@ -232,7 +232,7 @@ DeviceFunctions device_transformed(World& world, DeviceFunctions& v, const Tenso
     g.name = "transformed";
     const mra::size_type N = v.size(), M = U.dim(1);
     MADNESS_CHECK_THROW(U.dim(0) == long(N), "device_transformed: U must have v.size() rows");
-    require_one_batch(*layout_of(v), "device_transformed");
+    require_one_group(*layout_of(v), "device_transformed");
     auto fns_out = make_mrattg_functionset(M);
     NodeEdge in_e, out_e, trunc_e;
     DeviceFunctions out;
@@ -256,7 +256,7 @@ std::vector<double> device_transform_norms(World& world, DeviceFunctions& v, con
     g.name = "transform_norms";
     const mra::size_type N = v.size(), M = U.dim(1);
     MADNESS_CHECK_THROW(U.dim(0) == long(N), "device_transform_norms: U must have v.size() rows");
-    require_one_batch(*layout_of(v), "device_transform_norms");
+    require_one_group(*layout_of(v), "device_transform_norms");
     auto fns_out = make_mrattg_functionset(M);
     NodeEdge in_e, out_e;
     ttg::Edge<mra::Key<3>, mra::DenseTensor<T, 1>> norm_e;
@@ -299,8 +299,8 @@ void device_update(World& world, DeviceFunctions& a, DeviceFunctions& r, const s
     MraGraph g;
     g.name = "update";
     const mra::size_type N = a.size();
-    const DeviceLayout layout = layout_of(a);   // a diagonal transform: within each batch
-    MADNESS_CHECK_THROW(same_batches(*layout, *layout_of(r)), "device_update: a and r in different batches");
+    const DeviceLayout layout = layout_of(a);   // a diagonal transform: within each group
+    MADNESS_CHECK_THROW(same_groups(*layout, *layout_of(r)), "device_update: a and r in different groups");
     auto fns = make_mrattg_functionset(layout);
     Tensor<double> D(static_cast<long>(N), static_cast<long>(N));
     for (mra::size_type i = 0; i < N; ++i) D(i, i) = c[i];

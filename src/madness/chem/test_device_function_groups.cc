@@ -18,19 +18,19 @@
   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA 02111-1307 USA
 */
 
-/// \file test_device_batches.cc
-/// \brief The device operations of the SCF on orbitals split into batches, against MADNESS.
+/// \file test_device_function_groups.cc
+/// \brief The device operations of the SCF on orbitals split into groups, against MADNESS.
 ///
-/// The orbitals (sums of random Gaussians) are uploaded in 1, 2 and 3 batches
-/// (set_device_orbital_batches), each held and processed by its own group of processes, and the
-/// operations that stay within the batches are compared with MADNESS: upload and download, norms
-/// and <psi_i|psi_i>, a potential applied to all orbitals (replicated into every batch), a
-/// transform block-diagonal in the batches, normalization (a decision from the norms of all
-/// batches), the update psi_i - c_i r_i, a linear combination of sets, and the density (partial
-/// densities of the batches summed into one function on all processes) with its Coulomb
-/// potential, matrices of inner products across the batches (<psi_i|V psi_j>, <psi_i|psi_j>, the
-/// kinetic matrix against one batch), a decision from such a matrix, and transforms that couple
-/// the batches (by a fixed U and by one decided in the graph). Concatenation must refuse several.
+/// The orbitals (sums of random Gaussians) are uploaded in 1, 2 and 3 groups
+/// (set_device_function_groups), each held and processed by its own processes, and the
+/// operations that stay within the groups are compared with MADNESS: upload and download, norms
+/// and <psi_i|psi_i>, a potential applied to all orbitals (replicated into every group), a
+/// transform block-diagonal in the groups, normalization (a decision from the norms of all
+/// groups), the update psi_i - c_i r_i, a linear combination of sets, and the density (partial
+/// densities of the groups summed into one function on all processes) with its Coulomb
+/// potential, matrices of inner products across the groups (<psi_i|V psi_j>, <psi_i|psi_j>, the
+/// kinetic matrix against one group), a decision from such a matrix, and transforms that couple
+/// the groups (by a fixed U and by one decided in the graph). Concatenation must refuse several.
 ///
 /// Options (key=value): n (orbitals, 5), k (6), thresh (1e-5), L (20), seed (1), tol (relative
 /// tolerance, 1e-10), ctol (of the Coulomb potential, 1e-6). Exit code 0 if every check passes.
@@ -138,56 +138,56 @@ int run(World& world, const std::map<std::string, std::string>& args) {
     const functionT like = psi.front();
     poperatorT coulop(CoulombOperatorPtr(world, 1e-6, thresh));
 
-    Tensor<double> kin_one;   // the kinetic matrix with one batch
-    vecfuncT rneg_one;        // the BSH residual with one batch, and its norms
-    vecfuncT K_one;           // the exchange with one batch
+    Tensor<double> kin_one;   // the kinetic matrix with one group
+    vecfuncT rneg_one;        // the BSH residual with one group, and its norms
+    vecfuncT K_one;           // the exchange with one group
     std::vector<double> rnorm_one;
     for (int nb : {1, 2, 3}) {
         if (nb > N) continue;
-        set_device_orbital_batches(nb);
-        compress(world, psi);   // the references of the previous batches change its form
-        const std::string tag = std::to_string(nb) + " batches: ";
+        set_device_function_groups(nb);
+        compress(world, psi);   // the references of the previous groups change its form
+        const std::string tag = std::to_string(nb) + " groups: ";
         const DeviceLayout layout = device_orbital_layout(N);
 
         // upload, download, and where the nodes are
         DeviceFunctions psi_d = device_upload(world, psi);
         check(world, rel_diff(world, psi, psi_d, like) < tol, tag + "upload and download", rel_diff(world, psi, psi_d, like), tol);
         long misplaced = 0;
-        const mra::BatchGroups groups = layout->groups();
+        const mra::FunctionGroupProcs groups = layout->procs();
         fv(psi_d).for_each_local_node([&](const auto& key, const auto&) {
-            misplaced += !groups.is_member(key.batch(), world.rank());
+            misplaced += !groups.is_member(key.group(), world.rank());
         });
         world.gop.sum(misplaced);
-        check(world, misplaced == 0, tag + "nodes on their batch's group", misplaced, 0);
+        check(world, misplaced == 0, tag + "nodes on their group's processes", misplaced, 0);
 
-        // the devices of the nodes (4 per process): batches sharing a process each in their own
-        // share of its devices, a batch with a group of its own on all of them
+        // the devices of the nodes (4 per process): groups sharing a process each in their own
+        // share of its devices, a group with processes of its own on all of them
         {
             constexpr int ndev = 4;
             const DeviceDevMap devmap(groups, ndev);
             long off_share = 0, shared = 0, spread = 0;
             std::vector<std::set<int>> used(nb);
             fv(psi_d).for_each_local_node([&](const auto& key, const auto&) {
-                const auto [d0, d1] = groups.batch_devices(key.batch(), ndev);
+                const auto [d0, d1] = groups.group_devices(key.group(), ndev);
                 const int d = devmap(key);
                 off_share += (d < d0 || d >= d1);
-                used[key.batch()].insert(d);
+                used[key.group()].insert(d);
             });
-            for (mra::Batch a = 0; a < nb; ++a) {
-                const auto [sa, na] = groups.batch_slot(a);
-                // with no more batches on the process than devices, a batch's share is its own
-                for (mra::Batch b = a + 1; b < nb && na <= ndev; ++b)
-                    if (groups.batch_pes(a) == groups.batch_pes(b))
+            for (mra::FunctionGroup a = 0; a < nb; ++a) {
+                const auto [sa, na] = groups.group_slot(a);
+                // with no more groups on the process than devices, a group's share is its own
+                for (mra::FunctionGroup b = a + 1; b < nb && na <= ndev; ++b)
+                    if (groups.group_pes(a) == groups.group_pes(b))
                         for (int d : used[a]) shared += used[b].count(d);
-                // a batch alone on its processes uses all their devices
+                // a group alone on its processes uses all their devices
                 if (na == 1 && !used[a].empty() && int(used[a].size()) < ndev) ++spread;
             }
             world.gop.sum(off_share);
             world.gop.sum(shared);
             world.gop.sum(spread);
-            check(world, off_share == 0, tag + "nodes on their batch's devices", off_share, 0);
-            check(world, shared == 0, tag + "batches on one process on different devices", shared, 0);
-            check(world, spread == 0, tag + "a batch alone on its processes on all devices", spread, 0);
+            check(world, off_share == 0, tag + "nodes on their group's devices", off_share, 0);
+            check(world, shared == 0, tag + "groups on one process on different devices", shared, 0);
+            check(world, spread == 0, tag + "a group alone on its processes on all devices", spread, 0);
         }
 
         // norms and <psi_i|psi_i>
@@ -204,7 +204,7 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             check(world, (dd - rr).absmax() < tol, tag + "<psi_i|psi_i>", (dd - rr).absmax(), tol);
         }
 
-        // V psi_i, V replicated into every batch
+        // V psi_i, V replicated into every group
         DeviceFunctions Vpsi_d;
         device_apply_local_potential(world, V, psi_d, Vpsi_d, 0.0);
         vecfuncT Vpsi = mul(world, V, psi);
@@ -213,8 +213,8 @@ int run(World& world, const std::map<std::string, std::string>& args) {
         check(world, rel_diff(world, Vpsi, Vpsi_d, like) < tol, tag + "V psi_i, V replicated",
               rel_diff(world, Vpsi, Vpsi_d, like), tol);
 
-        // the BSH residual: one operator per orbital (its own eps), each batch applying those of
-        // its orbitals; against one batch
+        // the BSH residual: one operator per orbital (its own eps), each group applying those of
+        // its orbitals; against one group
         {
             tensorT eps(N), fockp(N, N);
             for (long i = 0; i < N; ++i) {
@@ -231,34 +231,34 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             }
             double dn = 0.0;
             for (long i = 0; i < N; ++i) dn = std::max(dn, std::abs(rnorm[i] - rnorm_one[i]));
-            check(world, rel_diff(world, rneg_one, r_d, like) < tol, tag + "BSH residual, against one batch",
+            check(world, rel_diff(world, rneg_one, r_d, like) < tol, tag + "BSH residual, against one group",
                   rel_diff(world, rneg_one, r_d, like), tol);
-            check(world, dn < tol, tag + "BSH residual norms, against one batch", dn, tol);
+            check(world, dn < tol, tag + "BSH residual norms, against one group", dn, tol);
         }
 
-        // the exchange K psi_i = sum_j psi_j G(psi_j psi_i): blocks of two batches each on one
-        // group, in one graph and in tiles of one round; against one batch (and its tiles)
+        // the exchange K psi_i = sum_j psi_j G(psi_j psi_i): blocks of two groups each on one
+        // group, in one graph and in tiles of one round; against one group (and its tiles)
         {
             DeviceOperatorCache cache;
             DeviceFunctions K_d = device_exchange(world, psi_d, 1e-4, cache, 0);
             if (nb == 1) K_one = device_download(world, K_d, like);
-            check(world, rel_diff(world, K_one, K_d, like) < tol, tag + "exchange, against one batch",
+            check(world, rel_diff(world, K_one, K_d, like) < tol, tag + "exchange, against one group",
                   rel_diff(world, K_one, K_d, like), tol);
-            // tiles of one pair with one batch, of parts of rounds with several (one pair of
+            // tiles of one pair with one group, of parts of rounds with several (one pair of
             // each block), and of two and four pairs (rounds cut, parts joined)
             for (std::size_t tile : {1, 2, 4}) {
                 DeviceFunctions K_t = device_exchange(world, psi_d, 1e-4, cache, tile);
                 check(world, rel_diff(world, K_one, K_t, like) < tol,
-                      tag + "exchange in tiles of " + std::to_string(tile) + ", against one batch",
+                      tag + "exchange in tiles of " + std::to_string(tile) + ", against one group",
                       rel_diff(world, K_one, K_t, like), tol);
             }
         }
 
-        // a transform block-diagonal in the batches
+        // a transform block-diagonal in the groups
         {
             Tensor<double> U(N, N);
-            for (mra::Batch b = 0; b < layout->num_batches(); ++b) {
-                const long o = layout->offset(b), n = layout->batch_size(b);
+            for (mra::FunctionGroup b = 0; b < layout->num_groups(); ++b) {
+                const long o = layout->offset(b), n = layout->group_size(b);
                 for (long i = 0; i < n; ++i)
                     for (long j = 0; j < n; ++j) U(o + i, o + j) = (i == j ? 1.0 : 0.0) + 0.2 * coef(gen);
             }
@@ -272,7 +272,7 @@ int run(World& world, const std::map<std::string, std::string>& args) {
                   rel_diff(world, transform(world, psi, U), t_d, like), tol);
         }
 
-        // normalization: the scaling decided from the norms of all batches
+        // normalization: the scaling decided from the norms of all groups
         {
             vecfuncT ref = copy(world, Vpsi);
             normalize(world, ref);
@@ -304,7 +304,7 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             check(world, rel_diff(world, ref, c_d, like) < tol, tag + "combine", rel_diff(world, ref, c_d, like), tol);
         }
 
-        // the density sum_i occ_i psi_i^2 (partial densities of the batches, summed into one function
+        // the density sum_i occ_i psi_i^2 (partial densities of the groups, summed into one function
         // on all processes) and its Coulomb potential, in one graph
         {
             tensorT occ(N);
@@ -332,7 +332,7 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             check(world, dv < ctol, tag + "Coulomb potential of the density", dv, ctol);
         }
 
-        // matrices of inner products across the batches: <psi_i|V psi_j>, and <psi_i|psi_j> (one set)
+        // matrices of inner products across the groups: <psi_i|V psi_j>, and <psi_i|psi_j> (one set)
         {
             Tensor<double> pv, pp;
             {
@@ -350,15 +350,15 @@ int run(World& world, const std::map<std::string, std::string>& args) {
             check(world, (pp - pp_ref).absmax() < tol, tag + "<psi_i|psi_j>", (pp - pp_ref).absmax(), tol);
         }
 
-        // the kinetic matrix (derivatives per batch, the matrix across them), against one batch
+        // the kinetic matrix (derivatives per group, the matrix across them), against one group
         {
             const Tensor<double> kin = device_kinetic_matrix(world, psi_d);
             if (nb == 1) kin_one = copy(kin);
             const double dk = (kin - kin_one).absmax();
-            check(world, dk < tol * kin_one.absmax(), tag + "kinetic matrix, against one batch", dk, tol * kin_one.absmax());
+            check(world, dk < tol * kin_one.absmax(), tag + "kinetic matrix, against one group", dk, tol * kin_one.absmax());
         }
 
-        // a decision from a matrix of all batches (the overlap): psi_i / sqrt(S_ii)
+        // a decision from a matrix of all groups (the overlap): psi_i / sqrt(S_ii)
         {
             vecfuncT ref = copy(world, psi);
             normalize(world, ref);
@@ -374,11 +374,11 @@ int run(World& world, const std::map<std::string, std::string>& args) {
                 g.store(g.transform(f, D, N, 0.0), n_d);
                 g.execute();
             }
-            check(world, rel_diff(world, ref, n_d, like) < tol, tag + "decision from the overlap of all batches",
+            check(world, rel_diff(world, ref, n_d, like) < tol, tag + "decision from the overlap of all groups",
                   rel_diff(world, ref, n_d, like), tol);
         }
 
-        // transforms that couple the batches: a fixed U, and U decided in the graph (the overlap S)
+        // transforms that couple the groups: a fixed U, and U decided in the graph (the overlap S)
         {
             Tensor<double> U(N, N);
             for (long i = 0; i < N; ++i)
@@ -392,14 +392,14 @@ int run(World& world, const std::map<std::string, std::string>& args) {
                 g.store(g.transform(f, S, N, 0.0), s_d);
                 g.execute();
             }
-            check(world, rel_diff(world, transform(world, psi, U), t_d, like) < tol, tag + "transform coupling the batches",
+            check(world, rel_diff(world, transform(world, psi, U), t_d, like) < tol, tag + "transform coupling the groups",
                   rel_diff(world, transform(world, psi, U), t_d, like), tol);
             const Tensor<double> S = matrix_inner(world, psi, psi);
             check(world, rel_diff(world, transform(world, psi, S), s_d, like) < tol,
-                  tag + "transform by a U decided from all batches", rel_diff(world, transform(world, psi, S), s_d, like), tol);
+                  tag + "transform by a U decided from all groups", rel_diff(world, transform(world, psi, S), s_d, like), tol);
         }
 
-        // concatenation combines batches: not supported yet
+        // concatenation combines groups: not supported yet
         if (nb > 1) {
             bool refused = false;
             try {
@@ -408,33 +408,33 @@ int run(World& world, const std::map<std::string, std::string>& args) {
                 g.concat(f, g.feed(Vpsi_d, true));
             } catch (const std::exception& e) {
                 // and says why (the message must outlive the throw)
-                refused = std::string(e.what()).find("several batches") != std::string::npos;
+                refused = std::string(e.what()).find("several groups") != std::string::npos;
             }
-            check(world, refused, tag + "concat refuses several batches, and says why", refused ? 0 : 1, 0);
-            // a rebatch into batches of another size: refused when the graph is built
+            check(world, refused, tag + "concat refuses several groups, and says why", refused ? 0 : 1, 0);
+            // a regroup into groups of another size: refused when the graph is built
             refused = false;
             try {
                 DeviceGraph g(world);
-                g.rebatch(g.feed(psi_d, true), one_batch(N + 1), [](int) { return std::vector<int>{0}; });
+                g.regroup(g.feed(psi_d, true), one_group(N + 1), [](int) { return std::vector<int>{0}; });
             } catch (const std::exception& e) {
                 refused = std::string(e.what()).find("another size") != std::string::npos;
             }
-            check(world, refused, tag + "rebatch refuses a target of another size", refused ? 0 : 1, 0);
+            check(world, refused, tag + "regroup refuses a target of another size", refused ? 0 : 1, 0);
         }
     }
-    // more batches than orbitals: one batch per orbital
+    // more groups than orbitals: one group per orbital
     {
-        set_device_orbital_batches(mra::Batch(N + 2));
+        set_device_function_groups(mra::FunctionGroup(N + 2));
         const DeviceLayout layout = device_orbital_layout(N);
-        check(world, layout->num_batches() == N, "more batches than orbitals: one per orbital",
-              double(layout->num_batches()) - double(N), 0);
+        check(world, layout->num_groups() == N, "more groups than orbitals: one per orbital",
+              double(layout->num_groups()) - double(N), 0);
         compress(world, psi);
         DeviceFunctions psi_d = device_upload(world, psi);
-        check(world, rel_diff(world, psi, psi_d, like) < tol, "more batches than orbitals: upload and download",
+        check(world, rel_diff(world, psi, psi_d, like) < tol, "more groups than orbitals: upload and download",
               rel_diff(world, psi, psi_d, like), tol);
     }
-    set_device_orbital_batches(1);
-    if (world.rank() == 0) print(failures ? "device batches test FAILED" : "device batches test passed");
+    set_device_function_groups(1);
+    if (world.rank() == 0) print(failures ? "device groups test FAILED" : "device groups test passed");
     return failures ? 1 : 0;
 }
 

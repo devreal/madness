@@ -46,7 +46,7 @@
 #include <madness/chem/SCF.h>
 #include <madness/mra/lbdeux.h>
 
-namespace mra { class BatchLayout; }
+namespace mra { class FunctionGroupLayout; }
 
 namespace madness {
 
@@ -141,27 +141,27 @@ namespace madness {
         /// out_j = sum_i in_i U(i,j), truncated with tol unless tol == 0
         Functions transform(Functions in, const Tensor<double>& U, double tol, const std::string& name = "transform");
         /// the same with U computed in the graph; M is the number of columns of U. With the
-        /// functions in several batches, block_diagonal declares that U does not couple them
-        /// (e.g., a scaling): each batch then transforms its own, without communication.
+        /// functions in several groups, block_diagonal declares that U does not couple them
+        /// (e.g., a scaling): each group then transforms its own, without communication.
         Functions transform(Functions in, Matrix U, std::size_t M, double tol, bool block_diagonal = false);
         /// [a, b]: the functions of a followed by those of b
         Functions concat(Functions a, Functions b);
 
-        /// the batches of a set: their sizes and process groups
-        using Layout = std::shared_ptr<const mra::BatchLayout>;
-        /// the batches of f
+        /// the groups of a set: their sizes and process groups
+        using Layout = std::shared_ptr<const mra::FunctionGroupLayout>;
+        /// the groups of f
         Layout layout(Functions f);
-        /// a set in the batches of `out`, batch t holding the functions of the batch b of in with
+        /// a set in the groups of `out`, group t holding the functions of the group b of in with
         /// t in targets(b) (each t in the targets of one b, of b's size): b's nodes are sent to the
         /// group of t. in is only read (it may be used again).
-        Functions rebatch(Functions in, Layout out, std::function<std::vector<int>(int)> targets,
-                          const std::string& name = "rebatch");
-        /// batch c of a set in the batches of `out`: the sum of the batches b of the sets
-        /// sources[k].first with sources[k].second(b) == c (-1: not summed); every batch of out
+        Functions regroup(Functions in, Layout out, std::function<std::vector<int>(int)> targets,
+                          const std::string& name = "regroup");
+        /// group c of a set in the groups of `out`: the sum of the groups b of the sets
+        /// sources[k].first with sources[k].second(b) == c (-1: not summed); every group of out
         /// receives at least one, of its size. The sets are only read.
         Functions sum_into(const std::vector<std::pair<Functions, std::function<int(int)>>>& sources, Layout out,
                            const std::string& name = "sum");
-        /// out_j = sum_i in_i U_b(i,j) within each batch b, from the batches of in to those of
+        /// out_j = sum_i in_i U_b(i,j) within each group b, from the groups of in to those of
         /// `out` (as many): blocks[b] has b's sizes in in and out, truncated with tol unless tol == 0
         Functions transform(Functions in, const std::vector<Tensor<double>>& blocks, Layout out, double tol,
                             const std::string& name = "transform");
@@ -207,15 +207,15 @@ namespace madness {
     /// the number of devices MRA-TTG uses per process: the largest of all processes (collective)
     int device_count(World& world);
 
-    /// The number of batches the orbitals are split into on the device (device_upload of a set of
-    /// orbitals or of functions of them): each batch is held and processed by its own group of
+    /// The number of groups the orbitals are split into on the device (device_upload of a set of
+    /// orbitals or of functions of them): each group is held and processed by its own group of
     /// processes. Process-wide; set it on all processes before uploading orbitals. Default 1, or
-    /// MRA_TTG_ORBITAL_BATCHES.
-    void set_device_orbital_batches(int nbatch);
+    /// MRA_TTG_FUNCTION_GROUPS.
+    void set_device_function_groups(int ngroup);
     /// Debugging aid: write the dot (GraphViz) description of every MRA-TTG graph into dir right
     /// before it executes, one file per graph (empty: none; the default is MRA_TTG_DOT)
     void set_device_dot_dir(const std::string& dir);
-    int device_orbital_batches();
+    int device_function_groups();
 
     /// Adds the cost of the nodes of a device vector on this process to the load balancer:
     /// per function, 8 for a node with children and 1 for a leaf (lbcost(1, 8)). A function's
@@ -236,12 +236,12 @@ namespace madness {
     /// multiplies there (and likewise for the functions' leafs). Node counts alone cut the space
     /// into pieces of equal orbital nodes, which for the exchange are not equal work: where many
     /// orbitals overlap (coarse levels, the middle of the molecule) the pairs grow quadratically.
-    /// Counts the pairs within each batch of v's nodes only. Returns the cost added on this
+    /// Counts the pairs within each group of v's nodes only. Returns the cost added on this
     /// process. Not while a graph executes.
     double device_add_exchange_lb_cost(LoadBalanceDeux<3>& lb, DeviceFunctions& v, double weight);
 
     /// copy MADNESS functions into a device vector: a set of orbitals (or of functions of them) in
-    /// the orbitals' batches (set_device_orbital_batches), a single function on all processes
+    /// the orbitals' groups (set_device_function_groups), a single function on all processes
     DeviceFunctions device_upload(World& world, const vecfuncT& f);
 
     /// copy a device vector into (compressed) MADNESS functions with the process map of `like`
@@ -274,7 +274,7 @@ namespace madness {
     /// a_i <- a_i - c_i r_i; consumes r
     void device_update(World& world, DeviceFunctions& a, DeviceFunctions& r, const std::vector<double>& c);
 
-    /// whether the tiles of the BSH residual take every ntiles-th orbital of a batch instead of a
+    /// whether the tiles of the BSH residual take every ntiles-th orbital of a group instead of a
     /// contiguous range (MRA_TTG_SPREAD_TILES, default 1). The device map is cut for all orbitals
     /// together; consecutive localized orbitals are near each other, so a contiguous tile's work
     /// lies on a few devices, a strided one's on all of them (water20, k=8: BSH 9.4 -> 8.2 s).
@@ -292,7 +292,7 @@ namespace madness {
     /// cache, the BSH operators reuse the 1D matrices of earlier ones (see DeviceOperatorCache).
     /// The orbitals are processed in tiles of about `tile` orbitals, one graph each (0: all in one;
     /// device_bsh_auto_tile: see device_bsh_tile); with the orbitals in
-    /// several batches, a tile is a part of every batch.
+    /// several groups, a tile is a part of every group.
     DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFunctions& Vpsi,
                                         const Tensor<double>& fockp, const tensorT& eps,
                                         const CalculationParameters& param, std::vector<double>& rnorm,

@@ -116,9 +116,9 @@ vecfuncT SCF::apply_bsh_mrattg(World& world, vecfuncT& Vpsi, const tensorT& eps,
         tts.push_back(device_ops::make_gaxpy(T(1.0), T(-1.0), gaussians, K, psi_compressed, recompress_result,
                                              residual_result, "residual"));
         tts.push_back(device_ops::make_norm(gaussians, K, residual_result, norm_result, "residual_norm"));
-        // the norms of all N functions arrive at the root of the (single) batch
+        // the norms of all N functions arrive at the root of the (single) group
         tts.push_back(ttg::make_tt([&norms, N](const mra::Key<NDIM>& key, const mra::DenseTensor<T, 1>& n) {
-            MADNESS_CHECK_THROW(key.level() == 0 && n.size() == N, "residual norms: expected one batch at the root");
+            MADNESS_CHECK_THROW(key.level() == 0 && n.size() == N, "residual norms: expected one group at the root");
             auto view = n.current_view();
             for (mra::size_type i = 0; i < N; ++i) norms[i] = view[i];
         }, ttg::edges(norm_result), ttg::edges(), "residual_norm_sink"));

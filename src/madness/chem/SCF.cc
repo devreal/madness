@@ -3010,9 +3010,9 @@ void SCF::solve_simple(World& world) {
     };
     const bool device_only = resident && local_potential && param.deriv() == "abgv";
     if (resident) {
-        if (mrattg_batches > 0) set_device_orbital_batches(mrattg_batches);
+        if (mrattg_function_groups > 0) set_device_function_groups(mrattg_function_groups);
         if (world.rank() == 0)
-            print("MRA-TTG: the orbitals in", std::min<int>(device_orbital_batches(), amo.size()), "batch(es)");
+            print("MRA-TTG: the orbitals in", std::min<int>(device_function_groups(), amo.size()), "function group(s)");
     }
     DeviceFunctions amo_d;
     // KAIN (maxsub > 1): the history of iterates psi^(s) and negated residuals -r^(s), oldest

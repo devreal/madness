@@ -46,12 +46,12 @@
 /// products; K accumulates on the device across the tiles. Unlike mul_sparse, the products are
 /// not screened.
 ///
-/// With the orbitals in several batches, the pairs are formed in blocks of two batches a <= b
+/// With the orbitals in several groups, the pairs are formed in blocks of two groups a <= b
 /// (the pairs i of a, j of b), each computed by the process group of one of them, to which the
 /// other one's orbitals are sent: the steps above run per block, the transforms within each
-/// block. A block's contributions to K psi_i of batch a and to K psi_j of batch b are sent to
-/// their batches and summed there. The blocks are scheduled in rounds (a round-robin
-/// tournament of the batches) in which every batch is in one block. A tile is a number of
+/// block. A block's contributions to K psi_i of group a and to K psi_j of group b are sent to
+/// their groups and summed there. The blocks are scheduled in rounds (a round-robin
+/// tournament of the groups) in which every group is in one block. A tile is a number of
 /// rounds or, if a round has more pairs than a tile, a part of one: a chunk of the pairs of
 /// each of its blocks.
 
@@ -234,8 +234,8 @@ std::size_t device_bsh_tile(World& world, DeviceFunctions& Vpsi) {
 
 namespace {
 
-/// the blocks (a, b), a <= b, of the pairs of nb batches in rounds, every batch in one block of
-/// each round: a round-robin tournament (circle method). With nb odd, the batch paired with the
+/// the blocks (a, b), a <= b, of the pairs of nb groups in rounds, every group in one block of
+/// each round: a round-robin tournament (circle method). With nb odd, the group paired with the
 /// dummy nb does its own block (a, a); with nb even, the blocks (a, a) form a last round.
 std::vector<std::vector<std::pair<int, int>>> exchange_rounds(int nb) {
     const int n = nb + nb % 2;
@@ -261,25 +261,25 @@ std::vector<std::vector<std::pair<int, int>>> exchange_rounds(int nb) {
     return rounds;
 }
 
-/// pairs (i, j) of the orbitals (global indices) of the block of batches a <= b
+/// pairs (i, j) of the orbitals (global indices) of the block of groups a <= b
 struct PairChunk { int a, b; std::vector<std::pair<long, long>> pairs; };
 
-/// one tile of the exchange with the orbitals in several batches: the pairs of `chunks`, their
-/// contributions added to K (empty: K is their sum, and every batch must be in a chunk)
-void exchange_tile_batched(World& world, DeviceFunctions& psi, DeviceOperatorCache& cache,
+/// one tile of the exchange with the orbitals in several groups: the pairs of `chunks`, their
+/// contributions added to K (empty: K is their sum, and every group must be in a chunk)
+void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCache& cache,
                            const std::vector<PairChunk>& chunks, DeviceFunctions& K) {
     const double thresh = FunctionDefaults<3>::get_thresh();
     const DeviceLayout L = layout_of(psi);
-    const auto off = [&](int b) { return long(L->offset(mra::Batch(b))); };
-    const auto size = [&](int b) { return long(L->batch_size(mra::Batch(b))); };
+    const auto off = [&](int b) { return long(L->offset(mra::FunctionGroup(b))); };
+    const auto size = [&](int b) { return long(L->group_size(mra::FunctionGroup(b))); };
 
     // the blocks: the pairs (i, j) of a and b, computed by the group of `home`, which
     // alternates between a and b (as for matrix_inner)
     struct Block { int a, b, home; std::vector<std::pair<long, long>> pairs; };
     std::vector<Block> blocks;
     for (const PairChunk& c : chunks) blocks.push_back({c.a, c.b, ((c.a + c.b) % 2 == 1) ? c.b : c.a, c.pairs});
-    // the directed products of each block by the batch of their targets: (target, source, pair
-    // in the block). A block of one batch has one set of them, a block of two one per batch.
+    // the directed products of each block by the group of their targets: (target, source, pair
+    // in the block). A block of one group has one set of them, a block of two one per group.
     struct Directed { int block, t, s; std::vector<std::array<long, 3>> d; };
     std::vector<Directed> dirs;
     for (int q = 0; q < int(blocks.size()); ++q) {
@@ -294,10 +294,10 @@ void exchange_tile_batched(World& world, DeviceFunctions& psi, DeviceOperatorCac
         if (B.a != B.b) dirs.push_back(std::move(db));
     }
 
-    // the layouts of the sets per block and per directed set, where their block's home batch is
+    // the layouts of the sets per block and per directed set, where their block's home group is
     const auto layout = [&](const std::vector<mra::size_type>& sizes, const std::vector<int>& homes) {
-        return std::make_shared<const mra::BatchLayout>(
-            sizes, L->groups().placed_as(std::vector<mra::Batch>(homes.begin(), homes.end())));
+        return std::make_shared<const mra::FunctionGroupLayout>(
+            sizes, L->procs().placed_as(std::vector<mra::FunctionGroup>(homes.begin(), homes.end())));
     };
     std::vector<mra::size_type> s_a, s_b, s_p, s_s, s_v, s_d, s_t;
     std::vector<int> h_q, h_r;
@@ -340,8 +340,8 @@ void exchange_tile_batched(World& world, DeviceFunctions& psi, DeviceOperatorCac
             Us.back()(d, target - off(D.t)) = 1.0;
         }
     }
-    // where the nodes of a batch go: the blocks and directed sets that use it
-    std::vector<std::vector<int>> to_a(L->num_batches()), to_b(L->num_batches()), to_s(L->num_batches()),
+    // where the nodes of a group go: the blocks and directed sets that use it
+    std::vector<std::vector<int>> to_a(L->num_groups()), to_b(L->num_groups()), to_s(L->num_groups()),
         v_to(blocks.size());
     for (int q = 0; q < int(blocks.size()); ++q) {
         to_a[blocks[q].a].push_back(q);
@@ -357,17 +357,17 @@ void exchange_tile_batched(World& world, DeviceFunctions& psi, DeviceOperatorCac
 
     DeviceGraph g(world, "exchange");
     auto f = g.feed(psi, true);
-    // [ttg: rebatch x2 + transform x2 + multiply + compress/truncate], per block
-    auto A = g.transform(g.rebatch(f, LA, targets(to_a), "x-to-A"), Ua, LP, 0.0, "x-A");
-    auto Bf = g.transform(g.rebatch(f, LB, targets(to_b), "x-to-B"), Ub, LP, 0.0, "x-B");
+    // [ttg: regroup x2 + transform x2 + multiply + compress/truncate], per block
+    auto A = g.transform(g.regroup(f, LA, targets(to_a), "x-to-A"), Ua, LP, 0.0, "x-A");
+    auto Bf = g.transform(g.regroup(f, LB, targets(to_b), "x-to-B"), Ub, LP, 0.0, "x-B");
     auto pair = g.multiply(A, Bf, thresh, "x-pair");
     // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
     auto v = g.convolution(cache.exchange_op, pair, thresh, &cache);
-    // [ttg: rebatch x2 + transform x2 + multiply + compress + transform], per directed set
-    auto C = g.transform(g.rebatch(f, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
-    auto W = g.transform(g.rebatch(v, LV, targets(v_to), "x-to-W"), Uw, LD, 0.0, "x-W");
+    // [ttg: regroup x2 + transform x2 + multiply + compress + transform], per directed set
+    auto C = g.transform(g.regroup(f, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
+    auto W = g.transform(g.regroup(v, LV, targets(v_to), "x-to-W"), Uw, LD, 0.0, "x-W");
     auto kp = g.transform(g.multiply(C, W, 0.0, "x-dir"), Us, LT, 0.0, "x-sum");
-    // the contributions to their batches, summed there (and to K so far)
+    // the contributions to their groups, summed there (and to K so far)
     std::vector<std::pair<DeviceGraph::Functions, std::function<int(int)>>> parts;
     parts.emplace_back(kp, [targets = std::vector<int>([&] {
         std::vector<int> t;
@@ -389,14 +389,14 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
     if (tile == device_exchange_auto_tile) tile = device_exchange_tile(world, psi, min_nodes_per_orbital);
 
     const DeviceLayout L = layout_of(psi);
-    if (L->num_batches() > 1) {
+    if (L->num_groups() > 1) {
         // The rounds, each cut into parts of at most `tile` pairs: every block of the round
         // contributes a chunk of its pairs to each part (the first chunk is never empty, so the
-        // first part, which starts K, reaches every batch). Consecutive parts form the tiles.
-        const auto off = [&](int b) { return long(L->offset(mra::Batch(b))); };
-        const auto size = [&](int b) { return long(L->batch_size(mra::Batch(b))); };
+        // first part, which starts K, reaches every group). Consecutive parts form the tiles.
+        const auto off = [&](int b) { return long(L->offset(mra::FunctionGroup(b))); };
+        const auto size = [&](int b) { return long(L->group_size(mra::FunctionGroup(b))); };
         std::vector<std::vector<PairChunk>> parts;
-        for (const auto& round : exchange_rounds(L->num_batches())) {
+        for (const auto& round : exchange_rounds(L->num_groups())) {
             std::vector<PairChunk> blocks;
             std::size_t npairs = 0;
             for (const auto& [a, b] : round) {
@@ -444,7 +444,7 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
                 chunks.insert(chunks.end(), parts[r1].begin(), parts[r1].end());
                 ++r1;
             }
-            exchange_tile_batched(world, psi, cache, chunks, K);
+            exchange_tile_grouped(world, psi, cache, chunks, K);
             r0 = r1;
         }
         return K;

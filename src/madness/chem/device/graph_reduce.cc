@@ -48,7 +48,7 @@ void DeviceGraph::Impl::add_matrix_sink(MatrixEdge e, Res& r, double fac, const 
 MatrixEdge DeviceGraph::Impl::add_matrix_inner(NodeEdge a, const DeviceLayout& la, NodeEdge b, const DeviceLayout& lb,
                                                 bool same, Res& r, double fac, const std::string& name) {
     MatrixEdge m_e;
-    if (la->num_batches() == 1 && lb->num_batches() == 1) {
+    if (la->num_groups() == 1 && lb->num_groups() == 1) {
         g.add(mra::make_matrix_inner<double, 3>(make_mrattg_functionset(la), make_mrattg_functionset(lb), g.K, a,
                                                 same ? a : b, m_e, name, device_procmap(la), device_devicemap(la),
                                                 inner_group));
@@ -59,44 +59,44 @@ MatrixEdge DeviceGraph::Impl::add_matrix_inner(NodeEdge a, const DeviceLayout& l
         add_matrix_sink(m_e, r, fac, name + "-sink");
         return m_e;
     }
-    // The pairs of batches (ba, bb), for a set with itself ba <= bb (the other half mirrored). A
-    // pair is computed under its own key (batch p) by the group of its home batch, one of ba and
-    // bb: the nodes of the home batch stay on their processes, those of the other are sent there.
-    // For a set with itself the home alternates, so that each batch is home to about half its pairs.
-    std::vector<std::pair<mra::Batch, mra::Batch>> pairs;
-    std::vector<std::pair<int, int>> ranges, slots;   // the home batch's group and slot
+    // The pairs of groups (ba, bb), for a set with itself ba <= bb (the other half mirrored). A
+    // pair is computed under its own key (group p) by the processes of its home group, one of ba and
+    // bb: the nodes of the home group stay on their processes, those of the other are sent there.
+    // For a set with itself the home alternates, so that each group is home to about half its pairs.
+    std::vector<std::pair<mra::FunctionGroup, mra::FunctionGroup>> pairs;
+    std::vector<std::pair<int, int>> ranges, slots;   // the home group's processes and slot
     std::vector<mra::size_type> sizes_a, sizes_b;
-    auto ta = std::make_shared<std::vector<std::vector<mra::Batch>>>(la->num_batches());
-    auto tb = std::make_shared<std::vector<std::vector<mra::Batch>>>(lb->num_batches());
-    for (mra::Batch ba = 0; ba < la->num_batches(); ++ba) {
-        for (mra::Batch bb = same ? ba : 0; bb < lb->num_batches(); ++bb) {
-            const mra::Batch p = mra::Batch(pairs.size());
-            MADNESS_CHECK_THROW(pairs.size() < 32767, "DeviceGraph: too many pairs of batches for a matrix");
+    auto ta = std::make_shared<std::vector<std::vector<mra::FunctionGroup>>>(la->num_groups());
+    auto tb = std::make_shared<std::vector<std::vector<mra::FunctionGroup>>>(lb->num_groups());
+    for (mra::FunctionGroup ba = 0; ba < la->num_groups(); ++ba) {
+        for (mra::FunctionGroup bb = same ? ba : 0; bb < lb->num_groups(); ++bb) {
+            const mra::FunctionGroup p = mra::FunctionGroup(pairs.size());
+            MADNESS_CHECK_THROW(pairs.size() < 32767, "DeviceGraph: too many pairs of groups for a matrix");
             pairs.emplace_back(ba, bb);
             const bool home_b = same && ((ba + bb) % 2 == 1);
-            const mra::BatchGroups& hg = home_b ? lb->groups() : la->groups();
-            ranges.push_back(hg.batch_pes(home_b ? bb : ba));
-            slots.push_back(hg.batch_slot(home_b ? bb : ba));
-            sizes_a.push_back(la->batch_size(ba));
-            sizes_b.push_back(lb->batch_size(bb));
+            const mra::FunctionGroupProcs& hg = home_b ? lb->procs() : la->procs();
+            ranges.push_back(hg.group_pes(home_b ? bb : ba));
+            slots.push_back(hg.group_slot(home_b ? bb : ba));
+            sizes_a.push_back(la->group_size(ba));
+            sizes_b.push_back(lb->group_size(bb));
             (*ta)[ba].push_back(p);
             (*tb)[bb].push_back(p);
         }
     }
-    const mra::BatchGroups pg(ranges, la->num_pes(), slots);
-    const DeviceLayout pa = std::make_shared<const mra::BatchLayout>(sizes_a, pg);
-    const DeviceLayout pb = std::make_shared<const mra::BatchLayout>(sizes_b, pg);
+    const mra::FunctionGroupProcs pg(ranges, la->num_pes(), slots);
+    const DeviceLayout pa = std::make_shared<const mra::FunctionGroupLayout>(sizes_a, pg);
+    const DeviceLayout pb = std::make_shared<const mra::FunctionGroupLayout>(sizes_b, pg);
     NodeEdge a_p, b_p;
-    g.add(mra::make_rebatch<double, 3>(a, a_p, [ta](mra::Batch x) { return (*ta)[x]; }, name + "-pairs-a",
+    g.add(mra::make_regroup<double, 3>(a, a_p, [ta](mra::FunctionGroup x) { return (*ta)[x]; }, name + "-pairs-a",
                                        device_procmap(la), device_devicemap(la)));
-    g.add(mra::make_rebatch<double, 3>(b, b_p, [tb](mra::Batch x) { return (*tb)[x]; }, name + "-pairs-b",
+    g.add(mra::make_regroup<double, 3>(b, b_p, [tb](mra::FunctionGroup x) { return (*tb)[x]; }, name + "-pairs-b",
                                        device_procmap(lb), device_devicemap(lb)));
     g.add(mra::make_matrix_inner<double, 3>(make_mrattg_functionset(pa), make_mrattg_functionset(pb), g.K, a_p, b_p,
                                             m_e, name, device_procmap(pa), device_devicemap(pa), inner_group));
     r.arrivals += int(pairs.size());
     r.place = [pairs, la, lb, same](const mra::Key<3>& key, const double* d, Tensor<double>& into, double f) {
-        const auto [ba, bb] = pairs[key.batch()];
-        const long oa = la->offset(ba), na = la->batch_size(ba), ob = lb->offset(bb), nb = lb->batch_size(bb);
+        const auto [ba, bb] = pairs[key.group()];
+        const long oa = la->offset(ba), na = la->group_size(ba), ob = lb->offset(bb), nb = lb->group_size(bb);
         for (long i = 0; i < na; ++i) {
             for (long j = 0; j < nb; ++j) {
                 into(oa + i, ob + j) += f * d[i*nb + j];
@@ -118,7 +118,7 @@ DeviceGraph::Result DeviceGraph::matrix_inner(Functions a, Functions b) {
 DeviceGraph::Result DeviceGraph::inner(Functions a, Functions b) {
     MADNESS_CHECK_THROW(a.size == b.size, "DeviceGraph::inner: a and b must have the same size");
     const DeviceLayout layout = pimpl->get(a).layout;
-    MADNESS_CHECK_THROW(same_batches(*layout, *pimpl->get(b).layout), "DeviceGraph::inner: a and b in different batches");
+    MADNESS_CHECK_THROW(same_groups(*layout, *pimpl->get(b).layout), "DeviceGraph::inner: a and b in different groups");
     auto& g = pimpl->g;
     Impl::Res& r = pimpl->add_result(long(a.size), 0);
     r.vector.emplace();
@@ -126,7 +126,7 @@ DeviceGraph::Result DeviceGraph::inner(Functions a, Functions b) {
     g.add(mra::make_inner<double, 3>(make_mrattg_functionset(layout), g.K, pimpl->get(a).compressed,
                                      pimpl->get(b).compressed, *r.vector, "inner", device_procmap(layout),
                                      device_devicemap(layout), pimpl->inner_group));
-    g.add(make_batch_vector_sink(*r.vector, r.value, layout, "inner_sink"));
+    g.add(make_group_vector_sink(*r.vector, r.value, layout, "inner_sink"));
     return Result{int(pimpl->results.size()) - 1};
 }
 
@@ -137,7 +137,7 @@ DeviceGraph::Result DeviceGraph::norms(Functions a) {
     r.vector.emplace();
     r.layout = layout;
     g.add(device_ops::make_norm(make_mrattg_functionset(layout), g.K, pimpl->get(a).compressed, *r.vector, "norm"));
-    g.add(make_batch_vector_sink(*r.vector, r.value, layout, "norm_sink"));
+    g.add(make_group_vector_sink(*r.vector, r.value, layout, "norm_sink"));
     return Result{int(pimpl->results.size()) - 1};
 }
 
@@ -145,7 +145,7 @@ DeviceGraph::Result DeviceGraph::kinetic_matrix(Functions psi) {
     using T = double;
     auto& g = pimpl->g;
     const mra::size_type N = psi.size;
-    // per batch: the derivatives and their compression; then the matrix across the batches
+    // per group: the derivatives and their compression; then the matrix across the groups
     const DeviceLayout layout = pimpl->get(psi).layout;
     auto fns = make_mrattg_functionset(layout);
     Impl::Res& r = pimpl->add_result(long(N), long(N));
@@ -154,14 +154,14 @@ DeviceGraph::Result DeviceGraph::kinetic_matrix(Functions psi) {
     std::array<RecEdge, 3> d_e;
     g.add(mra::make_gradient_compressed<T, 3>(pimpl->domain(), fns, g.functiondata, g.K, pimpl->get(psi).compressed,
                                               d_e, "gradient", device_procmap(layout), device_devicemap(layout)));
-    // With a single batch, each derivative's Gram matrix is formed while compressing it
+    // With a single group, each derivative's Gram matrix is formed while compressing it
     // (mra::make_compress_gram): the compressed derivatives are never stored.
     // MRA_TTG_KE_FUSED=0 compresses them and forms the matrix with make_matrix_inner.
     static const bool fused = [] {
         const char* e = std::getenv("MRA_TTG_KE_FUSED");
         return e == nullptr || std::atoi(e) != 0;
     }();
-    if (fused && layout->num_batches() == 1) {
+    if (fused && layout->num_groups() == 1) {
         r.place = [](const mra::Key<3>&, const double* d, Tensor<double>& into, double f) {
             for (long i = 0; i < into.size(); ++i) into.ptr()[i] += f * d[i];
         };

@@ -219,19 +219,19 @@ inline void check_device_tree(DeviceFunctions& d, const char* what) {
     if (bad) report_tree(snap, what);
 }
 
-/// The batches of a set of functions in the graphs of the SCF (mra::BatchLayout)
-using DeviceLayout = std::shared_ptr<const mra::BatchLayout>;
+/// The groups of a set of functions in the graphs of the SCF (mra::FunctionGroupLayout)
+using DeviceLayout = std::shared_ptr<const mra::FunctionGroupLayout>;
 
-/// N functions in a single batch on all processes
-inline DeviceLayout one_batch(mra::size_type N) {
-    return std::make_shared<const mra::BatchLayout>(mra::BatchLayout::even(N, 1));
+/// N functions in a single group on all processes
+inline DeviceLayout one_group(mra::size_type N) {
+    return std::make_shared<const mra::FunctionGroupLayout>(mra::FunctionGroupLayout::even(N, 1));
 }
 
-/// whether two layouts have the same batches (sizes), as operations on pairs of functions need
-inline bool same_batches(const mra::BatchLayout& a, const mra::BatchLayout& b) {
-    if (a.num_batches() != b.num_batches()) return false;
-    for (mra::Batch i = 0; i < a.num_batches(); ++i)
-        if (a.batch_size(i) != b.batch_size(i)) return false;
+/// whether two layouts have the same groups (sizes), as operations on pairs of functions need
+inline bool same_groups(const mra::FunctionGroupLayout& a, const mra::FunctionGroupLayout& b) {
+    if (a.num_groups() != b.num_groups()) return false;
+    for (mra::FunctionGroup i = 0; i < a.num_groups(); ++i)
+        if (a.group_size(i) != b.group_size(i)) return false;
     return true;
 }
 
@@ -241,45 +241,45 @@ inline void device_check(bool ok, const std::string& msg) {
     if (!ok) throw std::runtime_error(msg);
 }
 
-/// Operations that combine functions of different batches (transforms, concatenation, matrices
-/// of inner products) do not support several batches yet: check that a set has one.
-inline void require_one_batch(const mra::BatchLayout& layout, const std::string& what) {
-    device_check(layout.num_batches() == 1, what + ": functions in several batches are not supported yet");
+/// Operations that combine functions of different groups (transforms, concatenation, matrices
+/// of inner products) do not support several groups yet: check that a set has one.
+inline void require_one_group(const mra::FunctionGroupLayout& layout, const std::string& what) {
+    device_check(layout.num_groups() == 1, what + ": functions in several groups are not supported yet");
 }
 
-/// a sink for per-function values arriving per batch (norms, <a_i|b_i>), at the root of each
-/// batch: writes them into `value` at the batch's offset
-inline auto make_batch_vector_sink(ttg::Edge<mra::Key<3>, mra::DenseTensor<double, 1>> in, Tensor<double>& value,
+/// a sink for per-function values arriving per group (norms, <a_i|b_i>), at the root of each
+/// group: writes them into `value` at the group's offset
+inline auto make_group_vector_sink(ttg::Edge<mra::Key<3>, mra::DenseTensor<double, 1>> in, Tensor<double>& value,
                                    const DeviceLayout& layout, const std::string& name) {
     return ttg::make_tt([&value, layout](const mra::Key<3>& key, const mra::DenseTensor<double, 1>& v) {
-        const mra::Batch b = key.batch();
-        std::copy(v.current_view().data(), v.current_view().data() + layout->batch_size(b),
+        const mra::FunctionGroup b = key.group();
+        std::copy(v.current_view().data(), v.current_view().data() + layout->group_size(b),
                   value.ptr() + layout->offset(b));
     }, ttg::edges(in), ttg::edges(), name);
 }
 
-/// The number of batches the orbitals are split into in the device graphs (and every set of
-/// their size, uploaded with device_upload), at most one per function: each batch on its own
-/// group of processes (mra::BatchGroups). Process-wide, like FunctionDefaults; set it before orbitals are
-/// uploaded, with set_device_orbital_batches or MRA_TTG_ORBITAL_BATCHES (default 1).
-inline mra::Batch& device_orbital_batches_ref() {
-    static mra::Batch nb = [] {
-        const char* v = std::getenv("MRA_TTG_ORBITAL_BATCHES");
-        return mra::Batch(v ? std::max(1, std::atoi(v)) : 1);
+/// The number of groups the orbitals are split into in the device graphs (and every set of
+/// their size, uploaded with device_upload), at most one per function: each group on its own
+/// group of processes (mra::FunctionGroupProcs). Process-wide, like FunctionDefaults; set it before orbitals are
+/// uploaded, with set_device_function_groups or MRA_TTG_FUNCTION_GROUPS (default 1).
+inline mra::FunctionGroup& device_function_groups_ref() {
+    static mra::FunctionGroup nb = [] {
+        const char* v = std::getenv("MRA_TTG_FUNCTION_GROUPS");
+        return mra::FunctionGroup(v ? std::max(1, std::atoi(v)) : 1);
     }();
     return nb;
 }
 
 
-/// N orbitals (or functions of the orbitals, such as V psi) in the orbitals' batches, at most
-/// one batch per function (a single function, e.g. a potential, is one batch on all processes).
+/// N orbitals (or functions of the orbitals, such as V psi) in the orbitals' groups, at most
+/// one group per function (a single function, e.g. a potential, is one group on all processes).
 /// Every set of N functions gets the same layout.
 inline DeviceLayout device_orbital_layout(mra::size_type N) {
-    const mra::Batch nb = mra::Batch(std::min<mra::size_type>(device_orbital_batches_ref(), std::max<mra::size_type>(N, 1)));
-    return std::make_shared<const mra::BatchLayout>(mra::BatchLayout::even(N, nb));
+    const mra::FunctionGroup nb = mra::FunctionGroup(std::min<mra::size_type>(device_function_groups_ref(), std::max<mra::size_type>(N, 1)));
+    return std::make_shared<const mra::FunctionGroupLayout>(mra::FunctionGroupLayout::even(N, nb));
 }
 
-/// The process map of the MRA-TTG graphs of the SCF: a node goes to the group of its batch,
+/// The process map of the MRA-TTG graphs of the SCF: a node goes to the processes of its group,
 /// and within it where MADNESS's process map (FunctionDefaults<3>) puts it, shared by the
 /// group: with an SFCPmap the group's members take its parts in contiguous blocks
 /// (SFCPmap::group_part). A group of all processes uses MADNESS's map as it is, so a node
@@ -289,11 +289,11 @@ inline DeviceLayout device_orbital_layout(mra::size_type N) {
 struct DeviceProcMap {
     std::shared_ptr<WorldDCPmapInterface<Key<3>>> pmap = FunctionDefaults<3>::get_pmap();
     std::shared_ptr<const SFCPmap<3>> sfc = std::dynamic_pointer_cast<const SFCPmap<3>>(pmap);
-    mra::BatchGroups groups;   // of the set's batches (its layout's)
-    explicit DeviceProcMap(const mra::BatchGroups& groups) : groups(groups) {}
+    mra::FunctionGroupProcs groups;   // of the set's groups (its layout's)
+    explicit DeviceProcMap(const mra::FunctionGroupProcs& groups) : groups(groups) {}
     int operator()(const mra::Key<3>& key) const {
         const Key<3> k = key.to_madness_key();
-        const auto [first, last] = groups.batch_pes(key.batch());
+        const auto [first, last] = groups.group_pes(key.group());
         const int size = last - first;
         if (size == groups.num_pes()) return pmap->owner(k);
         if (sfc) return first + sfc->group_part(k, size).first;
@@ -301,24 +301,24 @@ struct DeviceProcMap {
     }
 };
 
-/// The device of a node within its process. Batches that share a process share its devices,
-/// each in its share of them (mra::BatchGroups::batch_devices); within the share, a node goes
-/// where the map assigns it (SFCPmap::device, within the batch's group as
+/// The device of a node within its process. Groups that share a process share its devices,
+/// each in its share of them (mra::FunctionGroupProcs::group_devices); within the share, a node goes
+/// where the map assigns it (SFCPmap::device, within the group's processes as
 /// SFCPmap::group_part, scaled to the share) or, for a map without devices, by a hash of the
 /// node's ancestor at a coarse level, so that nearby nodes share a device.
 struct DeviceDevMap {
     std::shared_ptr<const SFCPmap<3>> sfc =
         std::dynamic_pointer_cast<const SFCPmap<3>>(FunctionDefaults<3>::get_pmap());
-    mra::BatchGroups groups;   // of the set's batches (its layout's)
+    mra::FunctionGroupProcs groups;   // of the set's groups (its layout's)
     int ndevice;
-    DeviceDevMap(const mra::BatchGroups& groups, int ndevice) : groups(groups), ndevice(ndevice) {}
+    DeviceDevMap(const mra::FunctionGroupProcs& groups, int ndevice) : groups(groups), ndevice(ndevice) {}
     int operator()(const mra::Key<3>& key) const {
         const Key<3> k = key.to_madness_key();
-        const auto [d0, d1] = groups.batch_devices(key.batch(), ndevice);
+        const auto [d0, d1] = groups.group_devices(key.group(), ndevice);
         const int width = d1 - d0;
         if (width == 1) return d0;
         if (sfc) {
-            const auto [first, last] = groups.batch_pes(key.batch());
+            const auto [first, last] = groups.group_pes(key.group());
             const int part = sfc->group_part(k, last - first).second % ndevice;   // in [0, ndevice)
             return d0 + part * width / ndevice;
         }
@@ -327,49 +327,49 @@ struct DeviceDevMap {
     }
 };
 
-/// The maps of the tasks of a set of functions: by the groups of its batches (its layout's, or
-/// that of the function set's layout). The orbitals' batches are on their groups; a set in one
-/// batch (the density, potentials) is on all processes, as MADNESS holds such functions.
-/// Without an argument: a set in one batch.
-inline DeviceProcMap device_procmap(const mra::BatchGroups& groups) { return DeviceProcMap(groups); }
-inline DeviceProcMap device_procmap(const DeviceLayout& layout) { return device_procmap(layout->groups()); }
+/// The maps of the tasks of a set of functions: by the processes of its groups (its layout's, or
+/// that of the function set's layout). The orbitals' groups are on their processes; a set in one
+/// group (the density, potentials) is on all processes, as MADNESS holds such functions.
+/// Without an argument: a set in one group.
+inline DeviceProcMap device_procmap(const mra::FunctionGroupProcs& groups) { return DeviceProcMap(groups); }
+inline DeviceProcMap device_procmap(const DeviceLayout& layout) { return device_procmap(layout->procs()); }
 template <typename FunctionSetT>
-    requires requires(const FunctionSetT& f) { f.batchman()->groups(); }
+    requires requires(const FunctionSetT& f) { f.groupman()->procs(); }
 inline DeviceProcMap device_procmap(const std::shared_ptr<FunctionSetT>& fns) {
-    return device_procmap(fns->batchman()->groups());
+    return device_procmap(fns->groupman()->procs());
 }
 inline DeviceProcMap device_procmap() {
-    return device_procmap(mra::BatchGroups(1, ttg::default_execution_context().size()));
+    return device_procmap(mra::FunctionGroupProcs(1, ttg::default_execution_context().size()));
 }
 
 /// Host builds run every task on the host and take no device map (TTG would ask it for a device).
 #if defined(MRA_ENABLE_HOST)
-inline ttg::Void device_devicemap(const mra::BatchGroups&) { return {}; }
+inline ttg::Void device_devicemap(const mra::FunctionGroupProcs&) { return {}; }
 #else
-inline DeviceDevMap device_devicemap(const mra::BatchGroups& groups) {
+inline DeviceDevMap device_devicemap(const mra::FunctionGroupProcs& groups) {
     return DeviceDevMap(groups, std::max(1, ttg::device::num_devices()));
 }
 #endif
-inline auto device_devicemap(const DeviceLayout& layout) { return device_devicemap(layout->groups()); }
+inline auto device_devicemap(const DeviceLayout& layout) { return device_devicemap(layout->procs()); }
 template <typename FunctionSetT>
-    requires requires(const FunctionSetT& f) { f.batchman()->groups(); }
+    requires requires(const FunctionSetT& f) { f.groupman()->procs(); }
 inline auto device_devicemap(const std::shared_ptr<FunctionSetT>& fns) {
-    return device_devicemap(fns->batchman()->groups());
+    return device_devicemap(fns->groupman()->procs());
 }
 inline auto device_devicemap() {
-    return device_devicemap(mra::BatchGroups(1, ttg::default_execution_context().size()));
+    return device_devicemap(mra::FunctionGroupProcs(1, ttg::default_execution_context().size()));
 }
 
-/// the batches a device vector was stored in (one batch if it never was)
-inline DeviceLayout layout_of(DeviceFunctions& d) { return fv(d).layout() ? fv(d).layout() : one_batch(d.size()); }
+/// the groups a device vector was stored in (one group if it never was)
+inline DeviceLayout layout_of(DeviceFunctions& d) { return fv(d).layout() ? fv(d).layout() : one_group(d.size()); }
 
-/// the function set of a layout: its batches (the functions themselves are not used)
+/// the function set of a layout: its groups (the functions themselves are not used)
 inline auto make_mrattg_functionset(const DeviceLayout& layout) {
-    return mra::make_functionset<mra::Gaussian<double, 3>>(std::const_pointer_cast<mra::BatchLayout>(layout));
+    return mra::make_functionset<mra::Gaussian<double, 3>>(std::const_pointer_cast<mra::FunctionGroupLayout>(layout));
 }
 
-/// function set of N functions in a single batch
-inline auto make_mrattg_functionset(mra::size_type N) { return make_mrattg_functionset(one_batch(N)); }
+/// function set of N functions in a single group
+inline auto make_mrattg_functionset(mra::size_type N) { return make_mrattg_functionset(one_group(N)); }
 
 using DeviceFunctionSet = decltype(make_mrattg_functionset(1));
 using NodeEdge = ttg::Edge<mra::Key<3>, mra::FunctionsCompressedNode<double, 3>>;
@@ -379,7 +379,7 @@ using VectorEdge = ttg::Edge<mra::Key<3>, mra::DenseTensor<double, 1>>;
 using TTPtr = std::unique_ptr<ttg::TTBase>;
 
 /// The MRA-TTG operators the graphs of the SCF are built from, on the process and device maps
-/// of the SCF (device_procmap, device_devicemap) of the batches of their function set (of the
+/// of the SCF (device_procmap, device_devicemap) of the groups of their function set (of the
 /// output set for a transform), or of the layout of a vector or of host functions.
 ///
 /// Each forwards to the mra:: function of the same name, which is a template returning a TT
@@ -420,24 +420,24 @@ TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge 
 /// keep: leave them in the vector
 TTPtr make_feed(DeviceFunctions& v, ttg::Edge<mra::Key<3>, void>& control, NodeEdge& out, bool keep,
                 const std::string& name, const DeviceLayout& layout = nullptr);
-/// store the N functions arriving on `in` in the (empty) device vector v, in the batches of
-/// `layout` (one batch if null)
+/// store the N functions arriving on `in` in the (empty) device vector v, in the groups of
+/// `layout` (one group if null)
 TTPtr make_store(DeviceFunctions& v, NodeEdge& in, mra::size_type N, const std::string& name,
                  const DeviceLayout& layout = nullptr);
-/// load MADNESS functions (in the form of `out`'s nodes) into a graph, in the batches of
-/// `layout` (one batch if null)
+/// load MADNESS functions (in the form of `out`'s nodes) into a graph, in the groups of
+/// `layout` (one group if null)
 TTPtr make_vmra_load(const vecfuncT& f, ttg::Edge<mra::Key<3>, void>& control, RecEdge& out, const std::string& name,
                      const DeviceLayout& layout = nullptr);
 TTPtr make_vmra_load(const vecfuncT& f, ttg::Edge<mra::Key<3>, void>& control, NodeEdge& out, const std::string& name,
                      const DeviceLayout& layout = nullptr);
-/// store compressed nodes, in the batches of `layout` (one batch if null), into MADNESS
+/// store compressed nodes, in the groups of `layout` (one group if null), into MADNESS
 /// functions, adding the leaves MRA-TTG dropped (add_leaves)
 TTPtr make_vmra_store(vecfuncT& f, NodeEdge& in, const std::string& name = "vmra_store",
                       const DeviceLayout& layout = nullptr);
 
 } // namespace device_ops
 
-/// Feed MADNESS functions into an MRA-TTG graph as compressed nodes on `out`, in the batches of fns.
+/// Feed MADNESS functions into an MRA-TTG graph as compressed nodes on `out`, in the groups of fns.
 
 /// Compressed trees are loaded as-is; reconstructed trees are compressed in the graph.
 void load_compressed_mrattg(const vecfuncT& f, const DeviceFunctionSet& fns, mra::size_type K,
@@ -477,7 +477,7 @@ inline mra::FunctionData<double, 3>::BCType device_bc() {
     MADNESS_EXCEPTION("MRA-TTG: only free and zero boundary conditions are supported", bc(0, 0));
 }
 
-/// the tasks of one graph, started at the root key of a single batch
+/// the tasks of one graph, started at the root key of a single group
 struct MraGraph {
     std::string name = "graph";   // of its dot file (device_dot_dir_ref)
     ttg::Edge<mra::Key<3>, void> control;
