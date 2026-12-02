@@ -1188,16 +1188,40 @@ void SCF::initial_guess(World& world) {
     }
 
     // Use the initial density and potential to generate a better process map
-    functionT rho =
-            factoryT(world).functor(
-                    functorT(
-                            new MolecularGuessDensityFunctor(molecule,
-                                                             aobasis))).truncate_on_project();
+    auto host_guess_density = [&]() {
+        return factoryT(world).functor(functorT(new MolecularGuessDensityFunctor(molecule, aobasis)))
+                .truncate_on_project();
+    };
+    functionT rho;
+    functionT vcoul_device; // made with rho on MRA-TTG, the Coulomb potential of the unscaled rho
+#ifdef HAVE_MRA_TTG
+    static const bool host_guess_density_env = std::getenv("MRA_TTG_HOST_GUESS_DENSITY") != nullptr;
+    const std::string guess_core = molecule.parameters.core_type();
+    if (device_guess() && !host_guess_density_env && (guess_core.empty() || guess_core == "none")) {
+        {
+            DeviceRange range("Guess density");
+            device_guess_density(world, aobasis, molecule, coulop, &device_operator_cache(), factoryT(world), rho,
+                                 vcoul_device);
+        }
+        if (validate_mra_ttg) {
+            functionT ref = host_guess_density();
+            functionT vref = apply(*coulop, ref);
+            const double drho = (ref - rho).norm2(), dv = (vref - vcoul_device).norm2();
+            const double nrho = ref.norm2(), nv = vref.norm2();
+            if (world.rank() == 0) {
+                print("mra-ttg guess density : max ||mra-ttg - madness||", drho, " max ||madness||", nrho);
+                print("mra-ttg guess Coulomb potential : max ||mra-ttg - madness||", dv, " max ||madness||", nv);
+            }
+        }
+    } else
+#endif // HAVE_MRA_TTG
+    rho = host_guess_density();
     double nel = rho.trace();
     if (world.rank() == 0 and param.print_level() > 3)
         print("guess dens trace", nel);
     END_TIMER(world, "guess density");
     rho.scale(std::round(nel) / nel);
+    if (vcoul_device.is_initialized()) vcoul_device.scale(std::round(nel) / nel);
 
     if (world.size() > 1) {
         START_TIMER(world);
@@ -1233,7 +1257,7 @@ void SCF::initial_guess(World& world) {
             vnuc = potentialmanager->vnuclear();
             vnuc = vnuc + gthpseudopotential->vlocalpot();
         }
-        vlocal = vnuc + apply(*coulop, rho);
+        vlocal = vnuc + (vcoul_device.is_initialized() ? vcoul_device : apply(*coulop, rho));
         END_TIMER(world, "guess Coulomb potn");
         START_TIMER(world);
         vlocal = vlocal + make_lda_potential(world, rho);

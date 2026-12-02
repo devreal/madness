@@ -255,6 +255,11 @@ public:
         return numbf;
     }
 
+    /// Returns the square of the range of the center's functions (the largest shell range)
+    double rangesq() const {
+        return rmaxsq;
+    }
+
     /// Returns the number of shells on the center
     int nshell() const {
         return g.size();
@@ -556,6 +561,12 @@ public:
                 nbf += n;
             }
         }
+    }
+
+    /// Returns the basis of the atoms with this atomic number
+    const AtomicBasis& get_atomic_basis(int atomic_number) const {
+        MADNESS_ASSERT(atomic_number >= 0 && size_t(atomic_number) < ag.size());
+        return ag[atomic_number];
     }
 
     /// Returns the atomic alpha eigenvectors for atom iat

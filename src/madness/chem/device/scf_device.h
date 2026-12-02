@@ -129,6 +129,9 @@ namespace madness {
         /// as PotentialManager::make_nuclear_potential does on the host, with thresh; not
         /// truncated; one function
         Functions project_vnuclear(const Molecule& molecule, double thresh);
+        /// the atomic guess density of molecule (all-electron atoms) in aobasis, projected with
+        /// FunctionDefaults' thresh and truncate mode, not truncated
+        Functions project_guess_density(const AtomicBasisSet& aobasis, const Molecule& molecule);
         /// a_i b_i (a and b of the same size) or a_0 b_i (a of size 1), compressed, truncated
         /// with tol unless tol == 0. With screen_tol > 0, screened as madness::mul_sparse(a, b,
         /// screen_tol): a product ends where the terms refining it further would add are estimated
@@ -284,6 +287,12 @@ namespace madness {
     /// mul_sparse) and truncated; ao is kept
     void device_guess_matrices(World& world, DeviceFunctions& ao, const functionT& vlocal, double vtol,
                                Tensor<double>& overlap, Tensor<double>& kinetic, Tensor<double>& potential);
+    /// the atomic guess density (as MolecularGuessDensityFunctor, all-electron atoms) and its
+    /// Coulomb potential coulop*rho, projected and applied on MRA-TTG and returned to the host
+    /// with the process map of like
+    void device_guess_density(World& world, const AtomicBasisSet& aobasis, const Molecule& molecule,
+                              const poperatorT& coulop, DeviceOperatorCache* cache, const functionT& like,
+                              functionT& rho, functionT& vcoul);
     /// the guess orbitals mo_j = sum_i ao_i C(i,j), screened with vtol, truncated and normalized;
     /// ao is kept. The screening bounds each orbital's whole sum at a node (mra::TransformScreening),
     /// MADNESS's transform drops each term alone, so the orbitals differ slightly from the host
