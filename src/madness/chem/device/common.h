@@ -225,6 +225,13 @@ inline void check_device_tree(DeviceFunctions& d, const char* what) {
 using DeviceLayout = std::shared_ptr<const mra::FunctionGroupLayout>;
 
 /// N functions in a single group on all processes
+/// the initial level of a functor projected with mra::make_project as FunctionImpl projects one:
+/// FunctionImpl starts its refinement one level above FunctionDefaults' initial level (a box there
+/// may already be a leaf), make_project at the functor's initial level
+inline mra::Level device_initial_level() {
+    return std::max(0, FunctionDefaults<3>::get_initial_level() - 1);
+}
+
 inline DeviceLayout one_group(mra::size_type N) {
     return std::make_shared<const mra::FunctionGroupLayout>(mra::FunctionGroupLayout::even(N, 1));
 }

@@ -405,6 +405,11 @@ public:
         return vnuc;
     }
 
+    /// use v as the nuclear potential (e.g., projected elsewhere, as make_nuclear_potential does)
+    void set_vnuclear(const real_function_3d& v) {
+        vnuc = v;
+    }
+
     /**
      * @brief Projects the input wavefunctions onto the atomic core orbitals.
      *

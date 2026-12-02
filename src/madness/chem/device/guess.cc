@@ -57,12 +57,12 @@ namespace {
 
     /// the basis functions of aobasis for molecule as MRA-TTG functors, in the order of
     /// AtomicBasisSet::get_atomic_basis_function, refined as MADNESS projects an
-    /// AtomicBasisFunctor: from FunctionDefaults' initial level, and around the function's
+    /// AtomicBasisFunctor: from the initial level (device_initial_level), and around the function's
     /// center (its special point) down to the deeper of FunctionDefaults' special level and the
     /// functor's (FunctionImpl's constructor takes the maximum; the functor's default is 6)
     std::vector<AOFunctor> ao_functors(const AtomicBasisSet& aobasis, const Molecule& molecule) {
         const int nbf = aobasis.nbf(molecule);
-        const mra::Level initial_level = FunctionDefaults<3>::get_initial_level();
+        const mra::Level initial_level = device_initial_level();
         std::vector<AOFunctor> f;
         f.reserve(nbf);
         for (int i = 0; i < nbf; ++i) {

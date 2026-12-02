@@ -699,6 +699,25 @@ void SCF::make_nuclear_potential(World& world) {
         gthpseudopotential->make_pseudo_potential(world);
     }
     if (!molecule.parameters.psp_calc()) {
+#ifdef HAVE_MRA_TTG
+        // opt-in (MRA_TTG_DEVICE_VNUC=1): one project task per node of a deep tree is still slower
+        // than the host projection with a full thread pool
+        static const bool device_vnuc = std::getenv("MRA_TTG_DEVICE_VNUC") != nullptr;
+        const std::string core = molecule.parameters.core_type();
+        if (mrattg_resident && device_vnuc && molecule.parameters.pure_ae() && (core.empty() || core == "none")) {
+            DeviceFunctions vnuc_d;
+            const functionT like = factoryT(world);   // the process map of the host functions
+            {
+                DeviceRange range("Project vnuclear");
+                potentialmanager->set_vnuclear(device_project_vnuclear(world, molecule, vnuc_d, like));
+            }
+            if (validate_mra_ttg) {
+                PotentialManager ref(molecule, core);
+                ref.make_nuclear_potential(world);
+                validate_device_functions(world, vecfuncT{ref.vnuclear()}, vnuc_d, like, "vnuclear");
+            }
+        } else
+#endif // HAVE_MRA_TTG
         potentialmanager->make_nuclear_potential(world);
     }
     nuclear_potential_made_for = nuclear_potential_fingerprint(molecule);

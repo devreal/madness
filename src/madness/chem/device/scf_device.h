@@ -125,6 +125,10 @@ namespace madness {
         /// SCF::project_ao_basis_only does on the host, truncated with tol unless tol == 0, and
         /// normalized; in one group
         Functions project_ao_basis(const AtomicBasisSet& aobasis, const Molecule& molecule, double tol);
+        /// the nuclear attraction potential of molecule (all-electron), projected on the device
+        /// as PotentialManager::make_nuclear_potential does on the host, with thresh; not
+        /// truncated; one function
+        Functions project_vnuclear(const Molecule& molecule, double thresh);
         /// a_i b_i (a and b of the same size) or a_0 b_i (a of size 1), compressed, truncated
         /// with tol unless tol == 0. With screen_tol > 0, screened as madness::mul_sparse(a, b,
         /// screen_tol): a product ends where the terms refining it further would add are estimated
@@ -262,6 +266,12 @@ namespace madness {
 
     /// copy a device vector into (compressed) MADNESS functions with the process map of `like`
     vecfuncT device_download(World& world, DeviceFunctions& d, const functionT& like);
+
+    /// the nuclear attraction potential projected on the device into vnuc_d (device/vnuclear.cc;
+    /// cf. PotentialManager::make_nuclear_potential), and returned as a reconstructed MADNESS
+    /// function with the process map of `like`
+    real_function_3d device_project_vnuclear(World& world, const Molecule& molecule, DeviceFunctions& vnuc_d,
+                                             const functionT& like);
 
     /// The atomic initial guess on the device (device/guess.cc; cf. SCF::project_ao_basis and
     /// SCF::initial_guess).
