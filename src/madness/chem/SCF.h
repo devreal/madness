@@ -202,6 +202,9 @@ public:
     std::filesystem::path work_dir;
     std::shared_ptr<PotentialManager> potentialmanager;
     std::shared_ptr<GTHPseudopotential<double> > gthpseudopotential;
+    /// what the nuclear potential was made for (nuclear_potential_fingerprint), empty if not made
+    std::vector<double> nuclear_potential_made_for;
+    std::string nuclear_potential_core_type;
     Molecule molecule;
     CalculationParameters param;
     XCfunctional xc;
@@ -412,6 +415,10 @@ public:
     void project(World& world);
 
     void make_nuclear_potential(World& world);
+
+    /// whether the nuclear potential was made for the current molecule and FunctionDefaults<3>
+    /// (k, thresh, cell): make_nuclear_potential would rebuild the same functions
+    bool nuclear_potential_is_current() const;
 
     vecfuncT project_ao_basis(World& world, const AtomicBasisSet& aobasis);
 
@@ -727,7 +734,8 @@ public:
                 }
 
                 calc.set_protocol<3>(world, calc.param.protocol()[proto]);
-                calc.make_nuclear_potential(world);
+                // on the first rung the initial guess usually just made it at this protocol
+                if (not calc.nuclear_potential_is_current()) calc.make_nuclear_potential(world);
 
                 if (nv != nv_old) {
                     calc.amo.resize(calc.param.nmo_alpha());

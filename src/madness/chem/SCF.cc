@@ -670,6 +670,23 @@ void SCF::project(World& world) {
     }
 }
 
+/// what the nuclear and pseudopotentials depend on: the atoms (with their charges and
+/// smoothing radii), the pseudopotential settings, and FunctionDefaults<3>'s k, thresh and cell
+static std::vector<double> nuclear_potential_fingerprint(const Molecule& molecule) {
+    std::vector<double> f{double(FunctionDefaults<3>::get_k()), FunctionDefaults<3>::get_thresh(),
+                          double(molecule.parameters.psp_calc()), double(molecule.parameters.pure_ae()),
+                          double(molecule.natom())};
+    for (size_t i = 0; i < molecule.natom(); ++i) {
+        const Atom& atom = molecule.get_atom(i);
+        f.insert(f.end(), {double(atom.atomic_number), atom.q, atom.x, atom.y, atom.z, double(atom.pseudo_atom)});
+    }
+    const std::vector<double> rcut = molecule.get_rcut();
+    f.insert(f.end(), rcut.begin(), rcut.end());
+    const Tensor<double>& cell = FunctionDefaults<3>::get_cell();
+    for (long i = 0; i < cell.size(); ++i) f.push_back(cell.ptr()[i]);
+    return f;
+}
+
 void SCF::make_nuclear_potential(World& world) {
     PROFILE_MEMBER_FUNC(SCF);
     START_TIMER(world);
@@ -684,7 +701,15 @@ void SCF::make_nuclear_potential(World& world) {
     if (!molecule.parameters.psp_calc()) {
         potentialmanager->make_nuclear_potential(world);
     }
+    nuclear_potential_made_for = nuclear_potential_fingerprint(molecule);
+    nuclear_potential_core_type = molecule.parameters.core_type();
     END_TIMER(world, "Project vnuclear");
+}
+
+bool SCF::nuclear_potential_is_current() const {
+    return potentialmanager and not nuclear_potential_made_for.empty() and
+           nuclear_potential_made_for == nuclear_potential_fingerprint(molecule) and
+           nuclear_potential_core_type == molecule.parameters.core_type();
 }
 
 vecfuncT SCF::project_ao_basis(World& world, const AtomicBasisSet& aobasis) {
