@@ -258,6 +258,10 @@ public:
     /// host functions ao was set to with it (held, so that a new set cannot reuse their impls)
     std::shared_ptr<DeviceFunctions> ao_device;
     vecfuncT ao_device_host;
+    /// the nuclear potential on MRA-TTG, as projected there by make_nuclear_potential, and the
+    /// host function the potential manager holds with it (held, as ao_device_host)
+    std::shared_ptr<DeviceFunctions> vnuc_device;
+    functionT vnuc_device_host;
     std::vector<std::shared_ptr<real_derivative_3d> > gradop;
     double vtol;
     double current_energy;

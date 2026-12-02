@@ -698,23 +698,30 @@ void SCF::make_nuclear_potential(World& world) {
     if (!molecule.parameters.pure_ae()) {
         gthpseudopotential->make_pseudo_potential(world);
     }
+#ifdef HAVE_MRA_TTG
+    vnuc_device.reset();
+    vnuc_device_host.clear();
+#endif // HAVE_MRA_TTG
     if (!molecule.parameters.psp_calc()) {
 #ifdef HAVE_MRA_TTG
         // on the device with the resident solve; MRA_TTG_HOST_VNUC=1 projects it on the host
         static const bool device_vnuc = std::getenv("MRA_TTG_HOST_VNUC") == nullptr;
         const std::string core = molecule.parameters.core_type();
         if (mrattg_resident && device_vnuc && molecule.parameters.pure_ae() && (core.empty() || core == "none")) {
-            DeviceFunctions vnuc_d;
+            // the device copy stays there for the solve (see resident_vnuc in solve_simple)
+            auto vnuc_d = std::make_shared<DeviceFunctions>();
             const functionT like = factoryT(world);   // the process map of the host functions
             {
                 DeviceRange range("Project vnuclear");
-                potentialmanager->set_vnuclear(device_project_vnuclear(world, molecule, vnuc_d, like));
+                potentialmanager->set_vnuclear(device_project_vnuclear(world, molecule, *vnuc_d, like));
             }
             if (validate_mra_ttg) {
                 PotentialManager ref(molecule, core);
                 ref.make_nuclear_potential(world);
-                validate_device_functions(world, vecfuncT{ref.vnuclear()}, vnuc_d, like, "vnuclear");
+                validate_device_functions(world, vecfuncT{ref.vnuclear()}, *vnuc_d, like, "vnuclear");
             }
+            vnuc_device = vnuc_d;
+            vnuc_device_host = potentialmanager->vnuclear();
         } else
 #endif // HAVE_MRA_TTG
         potentialmanager->make_nuclear_potential(world);
@@ -3412,6 +3419,13 @@ void SCF::solve_simple(World& world) {
         DeviceFunctions vlocal_d;
         // the nuclear potential on the device; uploaded before a graph is built, as that runs a graph
         auto resident_vnuc = [&]() -> DeviceFunctions& {
+            // the potential projected on the device (make_nuclear_potential) is used as it is,
+            // instead of uploading the host copy of it again
+            if (vnuc_device && vnuc_device_host.get_impl() == vnuc.get_impl()) {
+                vnuc_d = DeviceFunctions();
+                vnuc_h.clear();
+                return *vnuc_device;
+            }
             if (vnuc_d.size() == 0 || vnuc_h.get_impl() != vnuc.get_impl()) {
                 DeviceRange range("Nuclear potential to device");
                 vnuc_d = device_upload(world, vecfuncT{vnuc});
