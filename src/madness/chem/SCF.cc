@@ -700,9 +700,8 @@ void SCF::make_nuclear_potential(World& world) {
     }
     if (!molecule.parameters.psp_calc()) {
 #ifdef HAVE_MRA_TTG
-        // opt-in (MRA_TTG_DEVICE_VNUC=1): one project task per node of a deep tree is still slower
-        // than the host projection with a full thread pool
-        static const bool device_vnuc = std::getenv("MRA_TTG_DEVICE_VNUC") != nullptr;
+        // on the device with the resident solve; MRA_TTG_HOST_VNUC=1 projects it on the host
+        static const bool device_vnuc = std::getenv("MRA_TTG_HOST_VNUC") == nullptr;
         const std::string core = molecule.parameters.core_type();
         if (mrattg_resident && device_vnuc && molecule.parameters.pure_ae() && (core.empty() || core == "none")) {
             DeviceFunctions vnuc_d;
