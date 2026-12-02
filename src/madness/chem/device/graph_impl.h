@@ -160,6 +160,49 @@ struct DeviceGraph::Impl {
     }
 };
 
+/// Whether projections run two tree levels per project task (the default where batching and
+/// results through the batch slots allow it, see mra::make_project_combined;
+/// MRA_TTG_PROJECT_LEVELS=1: one level)
+inline bool device_project_two_levels() {
+    static const bool two = [] {
+        const char* e = std::getenv("MRA_TTG_PROJECT_LEVELS");
+        return (e == nullptr || std::atoi(e) != 1) && mra::batching_enabled() && mra::detail::results_via_slot();
+    }();
+    return two;
+}
+
+/// Projects the functors fns (in the groups of layout) with thresh and truncate_mode, and
+/// compresses them, truncated with tol (not truncated if 0). data: the functors' shared data
+/// (see mra::make_project). With two levels per project task (device_project_two_levels()),
+/// the compression reads the nodes below the task keys from the tasks' packed output.
+template <typename FunctionSetT>
+NodeEdge project_compressed(DeviceGraph::Impl& impl, const std::shared_ptr<FunctionSetT>& fns,
+                            const DeviceLayout& layout, double thresh, int truncate_mode, double tol,
+                            const std::string& name, std::shared_ptr<const mra::DenseTensor<double, 1>> data = {}) {
+    auto& g = impl.g;
+    const double min_width = FunctionDefaults<3>::get_cell_min_width();
+    RecEdge projected;
+    NodeEdge compressed;
+    if (device_project_two_levels()) {
+        ttg::Edge<mra::Key<3>, mra::CombinedReconstructedNode<double, 3>> packed(name + "-packed");
+        g.add(mra::make_project_combined(impl.domain(), fns, g.K, g.functiondata, thresh, truncate_mode, min_width,
+                                         g.control, projected, packed, name.c_str(), device_procmap(layout),
+                                         device_devicemap(layout), std::move(data)));
+        g.add(mra::make_compress_combined<double, 3>(make_mrattg_functionset(layout), g.K, false, g.functiondata,
+                                                     projected, packed, compressed, "compress_" + name,
+                                                     device_procmap(layout), device_devicemap(layout),
+                                                     /*enable_truncate=*/tol > 0.0, tol,
+                                                     FunctionDefaults<3>::get_truncate_mode(), min_width));
+        return compressed;
+    }
+    g.add(mra::make_project(impl.domain(), fns, g.K, /*max_level=*/0, g.functiondata, thresh, truncate_mode,
+                            min_width, g.control, projected, name.c_str(), device_procmap(layout),
+                            device_devicemap(layout), std::move(data)));
+    add_compress(g.tts, make_mrattg_functionset(layout), g.K, g.functiondata, projected, compressed, tol,
+                 "compress_" + name);
+    return compressed;
+}
+
 } // namespace madness
 
 #endif // MADNESS_CHEM_DEVICE_GRAPH_IMPL_H__INCLUDED

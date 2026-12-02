@@ -40,7 +40,6 @@ namespace madness {
 
 DeviceGraph::Functions DeviceGraph::project_vnuclear(const Molecule& molecule, double thresh) {
     using Functor = mra::MolecularPotential<double>;
-    auto& g = pimpl->g;
 
     // the atoms, as Molecule::nuclear_attraction_potential sums them (pseudo-atoms do not count)
     const std::vector<double> rcut = molecule.get_rcut();
@@ -68,15 +67,10 @@ DeviceGraph::Functions DeviceGraph::project_vnuclear(const Molecule& molecule, d
     pimpl->operators.push_back(fns);
     pimpl->operators.push_back(data);
 
-    RecEdge projected;
-    NodeEdge compressed;
-    g.add(mra::make_project(pimpl->domain(), fns, g.K, /*max_level=*/0, g.functiondata, thresh,
-                            FunctionDefaults<3>::get_truncate_mode(), FunctionDefaults<3>::get_cell_min_width(),
-                            g.control, projected, "project_vnuc", device_procmap(layout), device_devicemap(layout),
-                            std::shared_ptr<const mra::DenseTensor<double, 1>>(data)));
     // not truncated (as PotentialManager::make_nuclear_potential)
-    add_compress(g.tts, make_mrattg_functionset(layout), g.K, g.functiondata, projected, compressed, 0.0,
-                 "compress_vnuc");
+    NodeEdge compressed = project_compressed(*pimpl, fns, layout, thresh, FunctionDefaults<3>::get_truncate_mode(),
+                                             /*tol=*/0.0, "project_vnuc",
+                                             std::shared_ptr<const mra::DenseTensor<double, 1>>(data));
     return pimpl->add_functions(compressed, layout);
 }
 

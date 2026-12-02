@@ -92,7 +92,6 @@ namespace {
 
 DeviceGraph::Functions DeviceGraph::project_ao_basis(const AtomicBasisSet& aobasis, const Molecule& molecule,
                                                      double tol) {
-    auto& g = pimpl->g;
     const std::vector<AOFunctor> f = ao_functors(aobasis, molecule);
     const mra::size_type N = f.size();
     MADNESS_CHECK_THROW(N > 0, "DeviceGraph::project_ao_basis: no basis functions");
@@ -103,15 +102,9 @@ DeviceGraph::Functions DeviceGraph::project_ao_basis(const AtomicBasisSet& aobas
     for (mra::size_type i = 0; i < N; ++i) view[i] = f[i];
     pimpl->operators.push_back(aofns);
 
-    RecEdge projected;
-    NodeEdge compressed;
     // projected as SCF::project_ao_basis_only: thresh and truncate mode 1, truncated on projection
-    g.add(mra::make_project(pimpl->domain(), aofns, g.K, /*max_level=*/0, g.functiondata,
-                            FunctionDefaults<3>::get_thresh(), /*truncate_mode=*/1,
-                            FunctionDefaults<3>::get_cell_min_width(), g.control, projected, "project_ao",
-                            device_procmap(layout), device_devicemap(layout)));
-    add_compress(g.tts, make_mrattg_functionset(layout), g.K, g.functiondata, projected, compressed, tol,
-                 "compress_ao");
+    NodeEdge compressed = project_compressed(*pimpl, aofns, layout, FunctionDefaults<3>::get_thresh(),
+                                             /*truncate_mode=*/1, tol, "project_ao");
     // normalized: scaled by 1/||ao_i|| while the functions wait in the graph
     Functions ao = pimpl->add_functions(compressed, layout);
     Matrix scale = decide(norms(ao), inverse_diagonal);
