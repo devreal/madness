@@ -121,6 +121,10 @@ namespace madness {
         Functions apply_local_potential(Functions v, Functions psi, double tol, double screen_tol = 0.0);
         /// sum_i occ_i psi_i^2 (cf. SCF::make_density): one function
         Functions density(Functions psi, const tensorT& occ);
+        /// the basis functions of aobasis for molecule, projected on the device as
+        /// SCF::project_ao_basis_only does on the host, truncated with tol unless tol == 0, and
+        /// normalized; in one group
+        Functions project_ao_basis(const AtomicBasisSet& aobasis, const Molecule& molecule, double tol);
         /// a_i b_i (a and b of the same size) or a_0 b_i (a of size 1), compressed, truncated
         /// with tol unless tol == 0. With screen_tol > 0, screened as madness::mul_sparse(a, b,
         /// screen_tol): a product ends where the terms refining it further would add are estimated
@@ -258,6 +262,23 @@ namespace madness {
 
     /// copy a device vector into (compressed) MADNESS functions with the process map of `like`
     vecfuncT device_download(World& world, DeviceFunctions& d, const functionT& like);
+
+    /// The atomic initial guess on the device (device/guess.cc; cf. SCF::project_ao_basis and
+    /// SCF::initial_guess).
+    /// The AO basis projected on the device into ao_d (truncated, normalized), and returned as
+    /// MADNESS functions with the process map of `like`
+    vecfuncT device_project_ao_basis(World& world, const AtomicBasisSet& aobasis, const Molecule& molecule,
+                                     DeviceFunctions& ao_d, const functionT& like);
+    /// the matrices of the guess Fock operator in the AO basis: <ao_i|ao_j>, the kinetic matrix
+    /// (abgv derivative) and <ao_i|vlocal|ao_j>, with vlocal ao_j screened with vtol (as
+    /// mul_sparse) and truncated; ao is kept
+    void device_guess_matrices(World& world, DeviceFunctions& ao, const functionT& vlocal, double vtol,
+                               Tensor<double>& overlap, Tensor<double>& kinetic, Tensor<double>& potential);
+    /// the guess orbitals mo_j = sum_i ao_i C(i,j), screened with vtol, truncated and normalized;
+    /// ao is kept. The screening bounds each orbital's whole sum at a node (mra::TransformScreening),
+    /// MADNESS's transform drops each term alone, so the orbitals differ slightly from the host
+    /// guess (water10 at thresh 1e-4: 2.7e-4) and are the closer ones to the exact transform
+    DeviceFunctions device_guess_orbitals(World& world, DeviceFunctions& ao, const Tensor<double>& C, double vtol);
 
     /// <a_i|b_j>; a and b may be the same vector
     Tensor<double> device_matrix_inner(World& world, DeviceFunctions& a, DeviceFunctions& b);

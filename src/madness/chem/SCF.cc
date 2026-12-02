@@ -712,11 +712,42 @@ bool SCF::nuclear_potential_is_current() const {
            nuclear_potential_core_type == molecule.parameters.core_type();
 }
 
+bool SCF::device_guess() const {
+#ifdef HAVE_MRA_TTG
+    static const bool host = std::getenv("MRA_TTG_HOST_GUESS") != nullptr;
+    return mrattg_resident && !host && molecule.parameters.pure_ae() && param.deriv() == "abgv";
+#else
+    return false;
+#endif
+}
+
 vecfuncT SCF::project_ao_basis(World& world, const AtomicBasisSet& aobasis) {
     PROFILE_MEMBER_FUNC(SCF);
     // Make at_to_bf, at_nbf ... map from atom to first bf on atom, and nbf/atom
     aobasis.atoms_to_bfn(molecule, at_to_bf, at_nbf);
 
+#ifdef HAVE_MRA_TTG
+    ao_device.reset();
+    ao_device_host.clear();
+    if (device_guess()) {
+        START_TIMER(world);
+        auto d = std::make_shared<DeviceFunctions>();
+        const functionT like = factoryT(world);   // the process map of the host functions
+        vecfuncT result;
+        {
+            DeviceRange range("Project AO basis");
+            result = device_project_ao_basis(world, aobasis, molecule, *d, like);
+        }
+        END_TIMER(world, "Project AO basis (device)");
+        if (validate_mra_ttg) {
+            vecfuncT ref = SCF::project_ao_basis_only(world, aobasis, molecule);
+            validate_device_functions(world, ref, *d, like, "AO basis");
+        }
+        ao_device = d;
+        ao_device_host = result;
+        return result;
+    }
+#endif // HAVE_MRA_TTG
     return SCF::project_ao_basis_only(world, aobasis, molecule);
 }
 
@@ -1223,70 +1254,102 @@ void SCF::initial_guess(World& world) {
         FunctionDefaults<3>::redistribute(world, lb.load_balance(param.get<int>("loadbalparts")));
         END_TIMER(world, "guess loadbal");
     }
-    START_TIMER(world);
-    tensorT overlap = matrix_inner(world, ao, ao, true);
-    END_TIMER(world, "guess overlap");
-    START_TIMER(world);
+    // the matrices of the guess Fock operator: on MRA-TTG with the AOs projected there
+    // (device_guess), else on the host
+    tensorT overlap, kinetic, potential;
+    auto host_matrices = [&](tensorT& S, tensorT& T, tensorT& P) {
+        START_TIMER(world);
+        S = matrix_inner(world, ao, ao, true);
+        END_TIMER(world, "guess overlap");
+        START_TIMER(world);
 
-    tensorT kinetic(ao.size(), ao.size());
-    {
-        distmatT dkinetic = kinetic_energy_matrix(world, ao);
-        dkinetic.copy_to_replicated(kinetic);
-    }
-    END_TIMER(world, "guess Kinet potn");
+        T = tensorT(ao.size(), ao.size());
+        {
+            distmatT dkinetic = kinetic_energy_matrix(world, ao);
+            dkinetic.copy_to_replicated(T);
+        }
+        END_TIMER(world, "guess Kinet potn");
 
-    START_TIMER(world);
-    reconstruct(world, ao);
-    vlocal.reconstruct();
-    vecfuncT vpsi;
+        START_TIMER(world);
+        reconstruct(world, ao);
+        vlocal.reconstruct();
+        vecfuncT vpsi;
 
-    //debug plots:
-    /*{
-            int npt=1001;
-            functionT rhotmp =
-                factoryT(world).functor(
-                                        functorT(
-                                                 new MolecularGuessDensityFunctor(molecule,
-                                                                                  aobasis))).truncate_on_project();
-            functionT vlda=make_lda_potential(world, rhotmp);
-            functionT coul=apply(*coulop, rhotmp);
-            plot_line("vlocal.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vlocal);
-            plot_line("vcoul.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vcoul);
-            plot_line("vlda.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vlda);
-            plot_line("dens.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, rhotmp);
+        //debug plots:
+        /*{
+                int npt=1001;
+                functionT rhotmp =
+                    factoryT(world).functor(
+                                            functorT(
+                                                     new MolecularGuessDensityFunctor(molecule,
+                                                                                      aobasis))).truncate_on_project();
+                functionT vlda=make_lda_potential(world, rhotmp);
+                functionT coul=apply(*coulop, rhotmp);
+                plot_line("vlocal.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vlocal);
+                plot_line("vcoul.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vcoul);
+                plot_line("vlda.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vlda);
+                plot_line("dens.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, rhotmp);
 
-            if (!param.pure_ae && !param.psp_calc){
-                real_function_3d vloc_ae;
-                vloc_ae = potentialmanager->vnuclear();
-                vloc_ae.reconstruct();
-                plot_line("vlocal_ae.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vloc_ae);
-                real_function_3d vloc_psp;
-                vloc_psp = gthpseudopotential->vlocalpot();
-                vloc_psp.reconstruct();
-                plot_line("vlocal_psp.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vloc_psp);
+                if (!param.pure_ae && !param.psp_calc){
+                    real_function_3d vloc_ae;
+                    vloc_ae = potentialmanager->vnuclear();
+                    vloc_ae.reconstruct();
+                    plot_line("vlocal_ae.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vloc_ae);
+                    real_function_3d vloc_psp;
+                    vloc_psp = gthpseudopotential->vlocalpot();
+                    vloc_psp.reconstruct();
+                    plot_line("vlocal_psp.dat",npt, {0.0,0.0,-50.0}, {0.0,0.0,50.0}, vloc_psp);
+                }
+            }*/
+
+        //vlocal treated in psp includes psp and ae contribution so don't need separate clause for mixed psp/AE
+        if (!molecule.parameters.pure_ae()) {
+            double enl;
+            tensorT occ = tensorT(ao.size());
+            for (int i = 0; i < param.nalpha(); ++i) {
+                occ[i] = 1.0;
             }
-        }*/
+            for (int i = param.nalpha(); size_t(i) < ao.size(); ++i) {
+                occ[i] = 0.0;
+            }
+            vpsi = gthpseudopotential->apply_potential(world, vlocal, ao, occ, enl);
+        } else {
+            vpsi = mul_sparse(world, vlocal, ao, vtol);
+        }
 
-    //vlocal treated in psp includes psp and ae contribution so don't need separate clause for mixed psp/AE
-    if (!molecule.parameters.pure_ae()) {
-        double enl;
-        tensorT occ = tensorT(ao.size());
-        for (int i = 0; i < param.nalpha(); ++i) {
-            occ[i] = 1.0;
+        compress(world, vpsi);
+        truncate(world, vpsi);
+        compress(world, ao);
+        P = matrix_inner(world, vpsi, ao, true);
+        vpsi.clear();
+        END_TIMER(world, "guess fock");
+    };
+#ifdef HAVE_MRA_TTG
+    const bool guess_on_device = device_guess() && ao_device && ao_device_host.size() == ao.size()
+                                 && ao.size() > 0 && ao_device_host.front().get_impl() == ao.front().get_impl();
+#else
+    const bool guess_on_device = false;
+#endif
+    if (guess_on_device) {
+#ifdef HAVE_MRA_TTG
+        START_TIMER(world);
+        {
+            DeviceRange range("Guess Fock matrix");
+            vlocal.reconstruct();
+            device_guess_matrices(world, *ao_device, vlocal, vtol, overlap, kinetic, potential);
         }
-        for (int i = param.nalpha(); size_t(i) < ao.size(); ++i) {
-            occ[i] = 0.0;
+        END_TIMER(world, "guess fock (device)");
+        if (validate_mra_ttg) {
+            tensorT S, T, P;
+            host_matrices(S, T, P);
+            validate_device_values(world, S, overlap, "guess overlap");
+            validate_device_values(world, T, kinetic, "guess kinetic matrix");
+            validate_device_values(world, P, potential, "guess potential matrix");
         }
-        vpsi = gthpseudopotential->apply_potential(world, vlocal, ao, occ, enl);
+#endif // HAVE_MRA_TTG
     } else {
-        vpsi = mul_sparse(world, vlocal, ao, vtol);
+        host_matrices(overlap, kinetic, potential);
     }
-
-    compress(world, vpsi);
-    truncate(world, vpsi);
-    compress(world, ao);
-    tensorT potential = matrix_inner(world, vpsi, ao, true);
-    vpsi.clear();
     tensorT fock = kinetic + potential;
     fock = 0.5 * (fock + transpose(fock));
     tensorT c, e;
@@ -1303,8 +1366,6 @@ void SCF::initial_guess(World& world) {
         if(world.rank() == 0){
             printf("\n              epot, ekin, efock %16.8f  %16.8f  %16.8f\n", ek, ep, ek+ep);
      */
-
-    END_TIMER(world, "guess fock");
 
     START_TIMER(world);
     sygvp(world, fock, overlap, 1, c, e);
@@ -1328,9 +1389,34 @@ void SCF::initial_guess(World& world) {
         ncore = molecule.n_core_orb_all();
     }
 
-    amo = transform(world, ao, c(_, Slice(ncore, ncore + param.nmo_alpha() - 1)), vtol, true);
-    truncate(world, amo);
-    normalize(world, amo);
+    // mo_j = sum_i ao_i C(i,j), truncated and normalized: on MRA-TTG with the AOs there
+    auto guess_orbitals = [&](const tensorT& C, const std::string& what) {
+#ifdef HAVE_MRA_TTG
+        if (guess_on_device) {
+            DeviceRange range("Guess orbitals");
+            DeviceFunctions mo_d = device_guess_orbitals(world, *ao_device, C, vtol);
+            vecfuncT mo = device_download(world, mo_d, ao.front());
+            if (validate_mra_ttg) {
+                // A difference of the order of thresh is expected here, not a bug: the host
+                // transform drops each term |C(i,j)| ||ao_i|| below the tolerance at a node alone,
+                // the device only an orbital whose whole sum is (mra::TransformScreening), so the
+                // device orbitals are the closer ones to the exact transform. The truncation that
+                // follows is the same on both sides.
+                vecfuncT ref = transform(world, ao, C, vtol, true);
+                truncate(world, ref);
+                normalize(world, ref);
+                validate_device_functions(world, ref, mo_d, ao.front(), what);
+            }
+            return mo;
+        }
+#endif // HAVE_MRA_TTG
+        vecfuncT mo = transform(world, ao, C, vtol, true);
+        truncate(world, mo);
+        normalize(world, mo);
+        return mo;
+    };
+
+    amo = guess_orbitals(copy(c(_, Slice(ncore, ncore + param.nmo_alpha() - 1))), "guess alpha orbitals");
     aeps = e(Slice(ncore, ncore + param.nmo_alpha() - 1));
 
     aocc = tensorT(param.nmo_alpha());
@@ -1341,9 +1427,7 @@ void SCF::initial_guess(World& world) {
     aset = group_orbital_sets(world, aeps, aocc, param.nmo_alpha());
 
     if (param.nbeta() && !param.spin_restricted()) {
-        bmo = transform(world, ao, c(_, Slice(ncore, ncore + param.nmo_beta() - 1)), vtol, true);
-        truncate(world, bmo);
-        normalize(world, bmo);
+        bmo = guess_orbitals(copy(c(_, Slice(ncore, ncore + param.nmo_beta() - 1))), "guess beta orbitals");
         beps = e(Slice(ncore, ncore + param.nmo_beta() - 1));
         bocc = tensorT(param.nmo_beta());
         for (int i = 0; i < param.nbeta(); ++i)
@@ -3078,6 +3162,15 @@ void SCF::solve_simple(World& world) {
     DeviceFunctions ao_d;
     vecfuncT ao_h;
     auto resident_ao = [&]() -> DeviceFunctions& {
+        // the AOs projected on the device (project_ao_basis) are used as they are, instead of a
+        // second copy, while the orbitals are in one group (they are in one group, see
+        // DeviceGraph::project_ao_basis)
+        if (ao_device && device_function_groups() == 1 && ao_device_host.size() == ao.size() && !ao.empty()
+            && ao_device_host.front().get_impl() == ao.front().get_impl()) {
+            ao_d = DeviceFunctions();
+            ao_h.clear();
+            return *ao_device;
+        }
         if (ao_d.size() == 0 || ao_h.size() != ao.size() || ao_h.front().get_impl() != ao.front().get_impl()) {
             DeviceRange range("AO basis to device");
             ao_d = device_upload(world, ao);
@@ -3126,14 +3219,15 @@ void SCF::solve_simple(World& world) {
                     DeviceRange range("Localization matrix (device)");
                     std::vector<functionT> fdip;
                     if (localizer.needs_dipole_matrix()) fdip = Localizer::dipole_functions<3>(world);
-                    else resident_ao();   // uploaded before the graph is built, as that runs a graph
+                    // uploaded before the graph is built, as that runs a graph
+                    DeviceFunctions* aod = localizer.needs_dipole_matrix() ? nullptr : &resident_ao();
                     DeviceGraph g(world, "localize_matrix");
                     auto psi = g.feed(amo_d, true);
                     std::vector<DeviceGraph::Result> r;
                     if (localizer.needs_dipole_matrix()) {
                         for (const auto& f : fdip) r.push_back(g.matrix_inner(psi, g.multiply(g.load(f), psi, 0.0, "dipole")));
                     } else {
-                        r.push_back(g.matrix_inner(psi, g.feed(ao_d, true)));
+                        r.push_back(g.matrix_inner(psi, g.feed(*aod, true)));
                     }
                     g.execute();
                     if (localizer.needs_dipole_matrix()) {

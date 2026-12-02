@@ -254,6 +254,10 @@ public:
     /// MRA-TTG counterparts of coulop and of the BSH operators' 1D terms, made on first use
     /// (device_operator_cache()) and reset with the protocol, like coulop
     std::shared_ptr<DeviceOperatorCache> device_operators;
+    /// the AO basis on MRA-TTG, as projected there by project_ao_basis (device_guess()), and the
+    /// host functions ao was set to with it (held, so that a new set cannot reuse their impls)
+    std::shared_ptr<DeviceFunctions> ao_device;
+    vecfuncT ao_device_host;
     std::vector<std::shared_ptr<real_derivative_3d> > gradop;
     double vtol;
     double current_energy;
@@ -421,6 +425,11 @@ public:
     bool nuclear_potential_is_current() const;
 
     vecfuncT project_ao_basis(World& world, const AtomicBasisSet& aobasis);
+
+    /// whether the AO basis is projected, and the atomic initial guess made, on MRA-TTG: with
+    /// --mra-ttg-resident, for all-electron calculations with the abgv derivative, unless
+    /// MRA_TTG_HOST_GUESS is set
+    bool device_guess() const;
 
     static vecfuncT project_ao_basis_only(World& world, const AtomicBasisSet& aobasis,
                                           const Molecule& molecule);
