@@ -101,17 +101,17 @@ DeviceGraph::Functions DeviceGraph::project_guess_density(const AtomicBasisSet& 
 
 void device_guess_density(World& world, const AtomicBasisSet& aobasis, const Molecule& molecule,
                           const poperatorT& coulop, DeviceOperatorCache* cache, const functionT& like,
-                          functionT& rho, functionT& vcoul) {
+                          functionT& rho, DeviceFunctions& vcoul) {
     {
         DeviceGraph g(world, "guess_density");
         auto rho_f = g.project_guess_density(aobasis, molecule);
         g.store(rho_f, rho, like);
         // as apply(*coulop, rho): not truncated
-        g.store(g.convolution(coulop, rho_f, 0.0, cache), vcoul, like);
+        g.store(g.convolution(coulop, rho_f, 0.0, cache), vcoul);
         g.execute();
     }
+    check_device_tree(vcoul, "device_guess_density");
     rho.reconstruct();
-    vcoul.reconstruct();
 }
 
 } // namespace madness

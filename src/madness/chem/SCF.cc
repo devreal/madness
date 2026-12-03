@@ -1199,7 +1199,9 @@ void SCF::initial_guess(World& world) {
                 .truncate_on_project();
     };
     functionT rho;
-    functionT vcoul_device; // made with rho on MRA-TTG, the Coulomb potential of the unscaled rho
+#ifdef HAVE_MRA_TTG
+    DeviceFunctions vcoul_d; // made with rho on MRA-TTG: the Coulomb potential of the unscaled rho
+#endif // HAVE_MRA_TTG
 #ifdef HAVE_MRA_TTG
     static const bool host_guess_density_env = std::getenv("MRA_TTG_HOST_GUESS_DENSITY") != nullptr;
     const std::string guess_core = molecule.parameters.core_type();
@@ -1207,12 +1209,13 @@ void SCF::initial_guess(World& world) {
         {
             DeviceRange range("Guess density");
             device_guess_density(world, aobasis, molecule, coulop, &device_operator_cache(), factoryT(world), rho,
-                                 vcoul_device);
+                                 vcoul_d);
         }
         if (validate_mra_ttg) {
             functionT ref = host_guess_density();
             functionT vref = apply(*coulop, ref);
-            const double drho = (ref - rho).norm2(), dv = (vref - vcoul_device).norm2();
+            const functionT vcoul = device_download(world, vcoul_d, factoryT(world)).front();
+            const double drho = (ref - rho).norm2(), dv = (vref - vcoul).norm2();
             const double nrho = ref.norm2(), nv = vref.norm2();
             if (world.rank() == 0) {
                 print("mra-ttg guess density : max ||mra-ttg - madness||", drho, " max ||madness||", nrho);
@@ -1226,8 +1229,8 @@ void SCF::initial_guess(World& world) {
     if (world.rank() == 0 and param.print_level() > 3)
         print("guess dens trace", nel);
     END_TIMER(world, "guess density");
-    rho.scale(std::round(nel) / nel);
-    if (vcoul_device.is_initialized()) vcoul_device.scale(std::round(nel) / nel);
+    const double rho_scale = std::round(nel) / nel;
+    rho.scale(rho_scale);
 
     if (world.size() > 1) {
         START_TIMER(world);
@@ -1250,9 +1253,38 @@ void SCF::initial_guess(World& world) {
         END_TIMER(world, "guess loadbal");
     }
 
+    // the matrices of the guess Fock operator on MRA-TTG, with the AOs projected there (device_guess)
+#ifdef HAVE_MRA_TTG
+    const bool guess_on_device = device_guess() && ao_device && ao_device_host.size() == ao.size()
+                                 && ao.size() > 0 && ao_device_host.front().get_impl() == ao.front().get_impl();
+    // and vlocal = vnuc + J[rho] + vxc formed there, from the nuclear potential projected there
+    // and the Coulomb potential made with rho: only vxc is made on the host
+    const bool vlocal_on_device = guess_on_device && vcoul_d.size() == 1 && vnuc_device
+                                  && vnuc_device_host.get_impl() == potentialmanager->vnuclear().get_impl()
+                                  && param.nalpha() + param.nbeta() > 1;
+#else
+    const bool guess_on_device = false;
+    const bool vlocal_on_device = false;
+#endif
+    // the Coulomb potential of rho on the host: made from rho, or from the device's
+    auto host_coulomb = [&]() -> functionT {
+#ifdef HAVE_MRA_TTG
+        if (vcoul_d.size() == 1) {
+            functionT v = device_download(world, vcoul_d, factoryT(world)).front();
+            v.scale(rho_scale);
+            return v;
+        }
+#endif // HAVE_MRA_TTG
+        return apply(*coulop, rho);
+    };
+
     // Diag approximate fock matrix to get initial mos
-    functionT vlocal;
-    if (param.nalpha() + param.nbeta() > 1) {
+    functionT vlocal, vxc;
+    if (vlocal_on_device) {
+        START_TIMER(world);
+        vxc = make_lda_potential(world, rho);
+        END_TIMER(world, "guess lda potn");
+    } else if (param.nalpha() + param.nbeta() > 1) {
         START_TIMER(world);
         real_function_3d vnuc;
         if (molecule.parameters.psp_calc()) {
@@ -1263,7 +1295,7 @@ void SCF::initial_guess(World& world) {
             vnuc = potentialmanager->vnuclear();
             vnuc = vnuc + gthpseudopotential->vlocalpot();
         }
-        vlocal = vnuc + (vcoul_device.is_initialized() ? vcoul_device : apply(*coulop, rho));
+        vlocal = vnuc + host_coulomb();
         END_TIMER(world, "guess Coulomb potn");
         START_TIMER(world);
         vlocal = vlocal + make_lda_potential(world, rho);
@@ -1282,7 +1314,7 @@ void SCF::initial_guess(World& world) {
         vlocal = vnuc;
     }
     rho.clear();
-    vlocal.reconstruct();
+    if (vlocal.is_initialized()) vlocal.reconstruct();
     if (world.size() > 1) {
         START_TIMER(world);
         LoadBalanceDeux<3> lb(world);
@@ -1373,22 +1405,29 @@ void SCF::initial_guess(World& world) {
         vpsi.clear();
         END_TIMER(world, "guess fock");
     };
-#ifdef HAVE_MRA_TTG
-    const bool guess_on_device = device_guess() && ao_device && ao_device_host.size() == ao.size()
-                                 && ao.size() > 0 && ao_device_host.front().get_impl() == ao.front().get_impl();
-#else
-    const bool guess_on_device = false;
-#endif
     if (guess_on_device) {
 #ifdef HAVE_MRA_TTG
         START_TIMER(world);
         {
             DeviceRange range("Guess Fock matrix");
-            vlocal.reconstruct();
-            device_guess_matrices(world, *ao_device, vlocal, vtol, overlap, kinetic, potential);
+            if (vlocal_on_device) {
+                vxc.reconstruct();
+                device_guess_matrices(world, *ao_device, *vnuc_device, vcoul_d, rho_scale, vxc, vtol, overlap,
+                                      kinetic, potential);
+            } else {
+                vlocal.reconstruct();
+                device_guess_matrices(world, *ao_device, vlocal, vtol, overlap, kinetic, potential);
+            }
         }
         END_TIMER(world, "guess fock (device)");
         if (validate_mra_ttg) {
+            if (vlocal_on_device) {
+                // the host's vlocal, as made above without the device
+                vlocal = potentialmanager->vnuclear() + host_coulomb();
+                vlocal = vlocal + vxc;
+                vlocal.truncate();
+                vlocal.reconstruct();
+            }
             tensorT S, T, P;
             host_matrices(S, T, P);
             validate_device_values(world, S, overlap, "guess overlap");

@@ -137,6 +137,32 @@ void device_guess_matrices(World& world, DeviceFunctions& ao, const functionT& v
     potential = g.get(P);
 }
 
+void device_guess_matrices(World& world, DeviceFunctions& ao, DeviceFunctions& vnuc, DeviceFunctions& vcoul,
+                           double coul_scale, const functionT& vxc, double vtol, Tensor<double>& overlap,
+                           Tensor<double>& kinetic, Tensor<double>& potential) {
+    DeviceGraph g(world, "guess_fock");
+    const double thresh = FunctionDefaults<3>::get_thresh();
+    auto a = g.feed(ao, true);
+    auto S = g.matrix_inner(a, a);
+    auto T = g.kinetic_matrix(a);
+    // vlocal = vnuc + coul_scale vcoul + vxc, truncated (cf. SCF::initial_guess). vnuc is copied
+    // in the graph: the gaxpy passes on the nodes of vnuc where vcoul has none, into the
+    // truncation of the second, which modifies them, while the feed with keep also hands them
+    // back to vnuc (TTG allows a non-copyable node only one such consumer; cf. device_coulomb)
+    Tensor<double> one(1, 1);
+    one(0, 0) = 1.0;
+    auto vn = g.transform(g.feed(vnuc, true), one, 0.0);
+    auto vnc = g.gaxpy(1.0, vn, coul_scale, g.feed(vcoul, true), 0.0);
+    auto vlocal = g.gaxpy(1.0, vnc, 1.0, g.load(vxc), thresh);
+    // v ao_i as mul_sparse(vlocal, ao, vtol), truncated
+    auto Va = g.apply_local_potential(vlocal, a, thresh, vtol);
+    auto P = g.matrix_inner(Va, a);
+    g.execute();
+    overlap = g.get(S);
+    kinetic = g.get(T);
+    potential = g.get(P);
+}
+
 DeviceFunctions device_guess_orbitals(World& world, DeviceFunctions& ao, const Tensor<double>& C, double vtol) {
     MADNESS_CHECK_THROW(C.dim(0) == long(ao.size()), "device_guess_orbitals: C must have ao.size() rows");
     DeviceGraph g(world, "guess_orbitals");

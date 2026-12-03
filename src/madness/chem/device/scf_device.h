@@ -287,12 +287,17 @@ namespace madness {
     /// mul_sparse) and truncated; ao is kept
     void device_guess_matrices(World& world, DeviceFunctions& ao, const functionT& vlocal, double vtol,
                                Tensor<double>& overlap, Tensor<double>& kinetic, Tensor<double>& potential);
-    /// the atomic guess density (as MolecularGuessDensityFunctor, all-electron atoms) and its
-    /// Coulomb potential coulop*rho, projected and applied on MRA-TTG and returned to the host
-    /// with the process map of like
+    /// the same with vlocal = vnuc + coul_scale vcoul + vxc formed on the device and truncated (as
+    /// SCF::initial_guess forms it on the host): vnuc and vcoul are kept, vxc comes from the host
+    void device_guess_matrices(World& world, DeviceFunctions& ao, DeviceFunctions& vnuc, DeviceFunctions& vcoul,
+                               double coul_scale, const functionT& vxc, double vtol, Tensor<double>& overlap,
+                               Tensor<double>& kinetic, Tensor<double>& potential);
+    /// the atomic guess density (as MolecularGuessDensityFunctor, all-electron atoms), projected
+    /// on MRA-TTG and returned to the host with the process map of like, and its Coulomb
+    /// potential coulop*rho, which stays on the device
     void device_guess_density(World& world, const AtomicBasisSet& aobasis, const Molecule& molecule,
                               const poperatorT& coulop, DeviceOperatorCache* cache, const functionT& like,
-                              functionT& rho, functionT& vcoul);
+                              functionT& rho, DeviceFunctions& vcoul);
     /// the guess orbitals mo_j = sum_i ao_i C(i,j), screened with vtol, truncated and normalized;
     /// ao is kept. The screening bounds each orbital's whole sum at a node (mra::TransformScreening),
     /// MADNESS's transform drops each term alone, so the orbitals differ slightly from the host
