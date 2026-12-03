@@ -49,6 +49,13 @@ public:
         return aobasis;
     }
 
+    /// run the optimization of the "new" method on the GPU where MRA-TTG provides it
+    /// (mra::linalg::localize_new_device); off by default
+    Localizer& set_use_device(const bool value) {
+        use_device = value;
+        return *this;
+    }
+
     /// hand the cholesky method last iteration's pivot order; it reads the order and
     /// overwrites it with the one it used (see localize_cholesky)
     Localizer& set_pivot_state(std::vector<long>* state) {
@@ -210,6 +217,7 @@ private:
     bool enforce_core_valence_separation=false;  /// no rotations between core and valence orbitals (distinguished by 'set')
     std::string method="new";           /// localization method
     std::vector<long>* pivot_state = nullptr;  /// cholesky pivot memory across SCF iterations
+    bool use_device = false;            /// the "new" method's optimization on the GPU (set_use_device)
 
 };
 

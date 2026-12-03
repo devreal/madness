@@ -3298,6 +3298,9 @@ void SCF::solve_simple(World& world) {
             const double trantol = vtol / std::min(30.0, double(amo.size()));
 #ifdef HAVE_MRA_TTG
             if (resident) {
+                // the optimization of the "new" method on the GPU (MRA_TTG_HOST_LOCALIZE=1: host)
+                static const bool host_localize = std::getenv("MRA_TTG_HOST_LOCALIZE") != nullptr;
+                localizer.set_use_device(!host_localize);
                 // [ttg: matrix_inner with the AO basis, or multiply x3 + matrix_inner; the optimization
                 //  on the host (collective); transform + truncate + norm + transform, with the KAIN
                 //  history rotated along]

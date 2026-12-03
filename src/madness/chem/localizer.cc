@@ -3,6 +3,9 @@
 //
 
 #include<madness/chem/localizer.h>
+#if defined(HAVE_MRA_TTG) && defined(MRA_HAVE_DEVICE_LINALG)
+#include <mra/linalg/localize.h>
+#endif
 #include <madness/mra/mra.h>
 #include <madness/mra/function_factory.h>
 #include <madness/tensor/jacobi.h>
@@ -514,11 +517,43 @@ DistributedMatrix<T> Localizer::localize_new(World& world, const Tensor<T>& mo_a
             MADNESS_CHECK(world.taskq.for_each(rangeT(0, nmo), grad_row).get());
         };
 
+        bool on_device = false;
+#if defined(HAVE_MRA_TTG) && defined(MRA_HAVE_DEVICE_LINALG)
+        if (use_device && nmo > 1) {
+            // the same optimization on the GPU, with the random numbers drawn here as below
+            std::vector<int> block(nao);
+            for (int a = 0; a < natom; ++a)
+                for (int mu = at_to_bf[a]; mu < at_to_bf[a] + at_nbf[a]; ++mu) block[mu] = a;
+            tensorT g0;
+            if (randomize) {
+                g0 = tensorT(nmo, nmo);
+                std::vector<double> rnd(static_cast<std::size_t>(nmo) * (nmo - 1) / 2);
+                RandomVector<double>(static_cast<int>(rnd.size()), rnd.data());
+                for (int i = 0; i < nmo; ++i) {
+                    for (int j = 0; j < i; ++j) {
+                        g0(i, j) = 0.1 * (rnd[static_cast<std::size_t>(i) * (i - 1) / 2 + j] - 0.5);
+                        g0(j, i) = -g0(i, j);
+                    }
+                }
+            }
+            auto random = [](double* v, int n) {
+                tensorT x(n);
+                x.fillrandom();
+                std::copy(x.ptr(), x.ptr() + n, v);
+            };
+            const tensorT Cc = copy(C); // contiguous
+            const auto stats = mra::linalg::localize_new_device(nmo, nao, Cc.ptr(), block.data(), natom, thresh, 1200,
+                                                                randomize ? g0.ptr() : nullptr, random, U.ptr(),
+                                                                doprint);
+            if (doprint) print("localize_new on the device:", stats.iterations, "iterations, W", stats.W);
+            on_device = true;
+        }
+#endif
         tensorT xprev; // previous search direction
         tensorT gprev; // previous gradient
         bool rprev = true; // if true previous iteration restricted step or did incomplete search (so don't do conjugate)
         const int N = (nmo * (nmo - 1)) / 2; // number of independent variables
-        for (int iter = 0; iter < 1200; ++iter) {
+        for (int iter = 0; iter < (on_device ? 0 : 1200); ++iter) {
             tensorT g(nmo, nmo);
             double W;
 
