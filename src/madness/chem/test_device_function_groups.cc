@@ -141,6 +141,7 @@ int run(World& world, const std::map<std::string, std::string>& args) {
     Tensor<double> kin_one;   // the kinetic matrix with one group
     vecfuncT rneg_one;        // the BSH residual with one group, and its norms
     vecfuncT K_one;           // the exchange with one group
+    vecfuncT Ks_one;          // the exchange with the destination screen, with one group
     std::vector<double> rnorm_one;
     std::vector<vecfuncT> rneg_full_one(2);   // with a Fock matrix that couples all orbitals, per tiling
     for (int nb : {1, 2, 3}) {
@@ -272,6 +273,50 @@ int run(World& world, const std::map<std::string, std::string>& args) {
                 check(world, rel_diff(world, K_one, K_t, like) < tol,
                       tag + "exchange in tiles of " + std::to_string(tile) + ", against one group",
                       rel_diff(world, K_one, K_t, like), tol);
+            }
+        }
+
+        // the sup bounds of the orbitals (the destination screen of the exchange): those of the host's
+        // sup_bound_map (madness/mra/supbound.h) in every box of each orbital's tree, which are the same
+        // sums of the same coefficients
+        {
+            const DeviceSupBounds sup = device_sup_bounds(world, psi_d);
+            reconstruct(world, psi);
+            double err = 0.0;
+            std::size_t boxes = 0;
+            std::vector<double> b(sup.size());
+            for (long i = 0; i < N; ++i) {
+                const SupBoundMap<3> host = psi[i].get_impl()->sup_bound_map();
+                for (auto it = psi[i].get_impl()->get_coeffs().begin(); it != psi[i].get_impl()->get_coeffs().end(); ++it) {
+                    const double ref = host(it->first);
+                    sup.bounds(it->first, b.data());
+                    err = std::max(err, std::abs(b[i] - ref) / std::max(ref, 1e-300));
+                    ++boxes;
+                }
+            }
+            world.gop.max(err);
+            compress(world, psi);
+            check(world, err < tol && boxes > 0, tag + "sup bounds, against the host's", err, tol);
+        }
+
+        // the exchange with the destination screen: within a fraction of the threshold of the
+        // unscreened one (the skipped blocks' share of the tolerance, in the product with the
+        // orbitals); with groups and in tiles, the same as with one group in one graph, as the
+        // same blocks are screened
+        {
+            const double stol = std::stod(get("stol", "1e-5"));
+            DeviceOperatorCache cache;
+            DeviceFunctions K_s = device_exchange(world, psi_d, 1e-4, cache, 0, 0.0, true);
+            if (nb == 1) Ks_one = device_download(world, K_s, like);
+            check(world, rel_diff(world, K_one, K_s, like) < stol, tag + "screened exchange, against unscreened",
+                  rel_diff(world, K_one, K_s, like), stol);
+            check(world, rel_diff(world, Ks_one, K_s, like) < tol, tag + "screened exchange, against one group",
+                  rel_diff(world, Ks_one, K_s, like), tol);
+            for (std::size_t tile : {1, 4}) {
+                DeviceFunctions K_t = device_exchange(world, psi_d, 1e-4, cache, tile, 0.0, true);
+                check(world, rel_diff(world, Ks_one, K_t, like) < tol,
+                      tag + "screened exchange in tiles of " + std::to_string(tile) + ", against one group",
+                      rel_diff(world, Ks_one, K_t, like), tol);
             }
         }
 

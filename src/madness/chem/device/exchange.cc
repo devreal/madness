@@ -43,8 +43,10 @@
 ///   K_i += sum_{d: target(d) = i} C_d W_d       (multiply, transform D -> N)
 ///
 /// The pairs are processed in tiles of one graph each, which bounds the device memory of the
-/// products; K accumulates on the device across the tiles. Unlike mul_sparse, the products are
-/// not screened.
+/// products; K accumulates on the device across the tiles. The products are screened as the host's
+/// mul_sparse (mul_tol). With apply_screen, so is the convolution, as the host Exchange's
+/// hfex_apply_screen: V_ij is computed in a box only to the accuracy that psi_i and psi_j, which
+/// it is multiplied with, leave there (their sup bounds, device_sup_bounds).
 ///
 /// With the orbitals in several groups, the pairs are formed in blocks of two groups a <= b
 /// (the pairs i of a, j of b), each computed by the process group of one of them, to which the
@@ -303,6 +305,27 @@ std::size_t device_vpsi_tile(World& world, DeviceFunctions& psi, double min_node
 
 namespace {
 
+/// The destination screen of the exchange potentials V_p = G(psi_i psi_j) of a convolution whose
+/// function `offset + k` is the pair pairs[offset + k] = (i, j): V_p is multiplied by psi_j (into
+/// K psi_i) and by psi_i (into K psi_j), so its factor in a box is the larger of their sup bounds
+/// there, capped at one (the host Exchange's screen with the symmetry used, exchangeoperator.cc).
+/// Empty without bounds.
+DeviceConvolutionScreen exchange_pair_screen(std::shared_ptr<const DeviceSupBounds> sup,
+                                             std::vector<std::pair<long, long>> pairs) {
+    if (!sup) return {};
+    return [sup = std::move(sup), pairs = std::move(pairs)](const Key<3>& key, std::size_t offset, std::size_t n,
+                                                           double* factors) {
+        thread_local std::vector<double> S;   // the bound of every orbital in the box
+        S.resize(sup->size());
+        sup->bounds(key, S.data());
+        for (std::size_t k = 0; k < n; ++k) {
+            const auto [i, j] = pairs.at(offset + k);
+            factors[k] = std::min(1.0, std::max(S[i], S[j]));
+        }
+        return true;
+    };
+}
+
 /// the blocks (a, b), a <= b, of the pairs of nb groups in rounds, every group in one block of
 /// each round: a round-robin tournament (circle method). With nb odd, the group paired with the
 /// dummy nb does its own block (a, a); with nb even, the blocks (a, a) form a last round.
@@ -336,7 +359,8 @@ struct PairChunk { int a, b; std::vector<std::pair<long, long>> pairs; };
 /// one tile of the exchange with the orbitals in several groups: the pairs of `chunks`, their
 /// contributions added to K (empty: K is their sum, and every group must be in a chunk)
 void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCache& cache,
-                           const std::vector<PairChunk>& chunks, DeviceFunctions& K) {
+                           const std::vector<PairChunk>& chunks, DeviceFunctions& K,
+                           std::shared_ptr<const DeviceSupBounds> sup) {
     const double thresh = FunctionDefaults<3>::get_thresh();
     // the screening of the products, as the host Exchange's mul_sparse(..., mul_tol)
     const double mul_tol = thresh * 0.1;
@@ -432,8 +456,11 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
     auto A = g.transform(g.regroup(f, LA, targets(to_a), "x-to-A"), Ua, LP, 0.0, "x-A");
     auto Bf = g.transform(g.regroup(f, LB, targets(to_b), "x-to-B"), Ub, LP, 0.0, "x-B");
     auto pair = g.multiply(A, Bf, thresh, "x-pair", mul_tol);
-    // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
-    auto v = g.convolution(cache.exchange_op, pair, thresh, &cache);
+    // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution; the pairs
+    // of the convolution's set are those of the blocks, in order (the groups of LP)
+    std::vector<std::pair<long, long>> set_pairs;
+    for (const Block& B : blocks) set_pairs.insert(set_pairs.end(), B.pairs.begin(), B.pairs.end());
+    auto v = g.convolution(cache.exchange_op, pair, thresh, &cache, exchange_pair_screen(sup, std::move(set_pairs)));
     // [ttg: regroup x2 + transform x2 + multiply + compress + transform], per directed set
     auto C = g.transform(g.regroup(f, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
     auto W = g.transform(g.regroup(v, LV, targets(v_to), "x-to-W"), Uw, LD, 0.0, "x-W");
@@ -453,13 +480,27 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
 } // namespace
 
 DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, DeviceOperatorCache& cache,
-                                std::size_t tile, double min_nodes_per_orbital) {
+                                std::size_t tile, double min_nodes_per_orbital, bool apply_screen) {
     const long N = long(psi.size());
     const double thresh = FunctionDefaults<3>::get_thresh();
     // the screening of the products, as the host Exchange's mul_sparse(..., mul_tol)
     const double mul_tol = thresh * 0.1;
     if (!cache.exchange_op) cache.exchange_op = poperatorT(CoulombOperatorPtr(world, lo, thresh));
     if (tile == device_exchange_auto_tile) tile = device_exchange_tile(world, psi, min_nodes_per_orbital);
+
+    // the destination screen of the potentials (hfex_apply_screen): the orbitals' sup bounds, once
+    // for all tiles
+    std::shared_ptr<const DeviceSupBounds> sup;
+    if (apply_screen) {
+        const double t0 = wall_time();
+        {
+            DeviceRange range("Exchange sup bounds");
+            sup = std::make_shared<const DeviceSupBounds>(device_sup_bounds(world, psi));
+        }
+        if (world.rank() == 0)
+            print("device exchange: apply screen, sup bounds of", sup->size(), "orbitals in", sup->num_boxes(),
+                  "boxes in", wall_time() - t0, "s");
+    }
 
     const DeviceLayout L = layout_of(psi);
     if (L->num_groups() > 1) {
@@ -517,7 +558,7 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
                 chunks.insert(chunks.end(), parts[r1].begin(), parts[r1].end());
                 ++r1;
             }
-            exchange_tile_grouped(world, psi, cache, chunks, K);
+            exchange_tile_grouped(world, psi, cache, chunks, K, sup);
             r0 = r1;
         }
         return K;
@@ -586,7 +627,8 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
             // [ttg: transform x2 + multiply + compress/truncate], after the previous tile's V
             auto pair = g.multiply(select(Ua, prev_v, "x-A"), select(Ub, prev_v, "x-B"), thresh, "x-pair", mul_tol);
             // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
-            auto v = g.convolution(cache.exchange_op, pair, thresh, &cache);
+            auto v = g.convolution(cache.exchange_op, pair, thresh, &cache,
+                                   exchange_pair_screen(sup, {pairs.begin() + p0, pairs.begin() + p0 + T}));
             prev_v = g.norms(v);
             // [ttg: transform x2 + multiply + compress + transform (sum over the sources)]; the
             // sources (2T functions) are selected once V is complete, not held through the convolution

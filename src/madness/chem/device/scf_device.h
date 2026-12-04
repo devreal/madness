@@ -42,6 +42,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <madness/chem/SCF.h>
 #include <madness/mra/lbdeux.h>
@@ -71,6 +72,14 @@ namespace madness {
     private:
         std::unique_ptr<Impl> pimpl;
     };
+
+    /// A destination screen of a device convolution (cf. apply_screen_t, madness/mra/applyscreen.h):
+    /// for the box `key` and the n functions of a group there, the first of which is function
+    /// `offset` of the set, writes into `factors` a bound on what each function's result will be
+    /// multiplied with in the box, capped at one, and returns true; or returns false to apply the
+    /// box unscreened. Called on the host, concurrently, by the tasks that apply to the box.
+    using DeviceConvolutionScreen =
+        std::function<bool(const Key<3>& key, std::size_t offset, std::size_t n, double* factors)>;
 
     /**
      * One MRA-TTG graph built from several operations that pass sets of functions
@@ -142,8 +151,11 @@ namespace madness {
                            double screen_tol = 0.0);
         /// op(in_i) for one convolution operator (e.g., Coulomb), compressed and truncated with
         /// tol unless tol == 0. With a cache, the MRA-TTG operator made for op is kept there and
-        /// reused, with every level of 1D matrices it generated, while op stays the same.
-        Functions convolution(const poperatorT& op, Functions in, double tol, DeviceOperatorCache* cache = nullptr);
+        /// reused, with every level of 1D matrices it generated, while op stays the same. With a
+        /// screen, the result of function i in a box is computed only to the accuracy the screen's
+        /// factor there leaves (DeviceConvolutionScreen).
+        Functions convolution(const poperatorT& op, Functions in, double tol, DeviceOperatorCache* cache = nullptr,
+                              DeviceConvolutionScreen screen = {});
         /// ops[i](in_i), one operator per function (e.g., the BSH operators of the orbitals), compressed
         /// and truncated with tol unless tol == 0. With a cache, the MRA-TTG operator reuses the 1D
         /// matrices of the term tables kept there (DeviceOperatorCache::bsh_tables) if they hold all of
@@ -385,6 +397,36 @@ namespace madness {
     /// tile of device_exchange: chosen by device_exchange_tile
     inline constexpr std::size_t device_exchange_auto_tile = std::size_t(-1);
 
+    /// Bounds on the largest magnitude of device functions inside every box (madness/mra/supbound.h),
+    /// from device_sup_bounds, held on every process.
+    class DeviceSupBounds {
+    public:
+        /// the answer for a box no bound is known for
+        static constexpr double unbounded() { return 1e300; }
+        /// the number of functions
+        std::size_t size() const { return nfunctions_; }
+        /// the bound of every function in the box `key` (out holds size() values): its own, or that of
+        /// the leaf of the function above the box; unbounded() where neither is known
+        void bounds(const Key<3>& key, double* out) const;
+        /// the boxes held, over all groups
+        std::size_t num_boxes() const;
+
+    private:
+        friend DeviceSupBounds device_sup_bounds(World& world, DeviceFunctions& f);
+        struct Group {
+            std::size_t offset = 0, size = 0;   // the functions of the group in the set
+            /// per box of the group's tree, the bounds of its functions (negative: below the leaf)
+            std::unordered_map<Key<3>, std::vector<double>, Hash<Key<3>>> box;
+        };
+        std::vector<Group> groups_;
+        std::size_t nfunctions_ = 0;
+    };
+
+    /// The sup bounds of the functions f in every box of their trees: the device reconstructs f,
+    /// bounds each leaf by its scaling coefficients (SupBoundMap::leaf_bound) and takes the max up
+    /// the tree; the bounds are then gathered on every process. f is kept. Collective.
+    DeviceSupBounds device_sup_bounds(World& world, DeviceFunctions& f);
+
     /// The growth of the orbitals (nodes per orbital) from those converged for a threshold to those
     /// converged for the next one of the protocol: their first iterations at the tighter threshold
     /// refine them (water10 HF, k=6 at 1e-4 to k=8 at 1e-6: 92 to 253 nodes, water20: 100 to 319
@@ -413,10 +455,11 @@ namespace madness {
     /// the Hartree-Fock exchange K psi_i = sum_j psi_j G(psi_j psi_i) with the Poisson operator G
     /// (lo, thresh) of the host Exchange, in tiles of `tile` pairs i <= j (0: all in one graph;
     /// device_exchange_auto_tile: see device_exchange_tile, with min_nodes_per_orbital); psi is
-    /// kept. G is kept in the cache.
+    /// kept. G is kept in the cache. With apply_screen, G P_ij is computed only where psi_i or
+    /// psi_j is significant (the host Exchange's hfex_apply_screen; device_sup_bounds).
     DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, DeviceOperatorCache& cache,
                                     std::size_t tile = device_exchange_auto_tile,
-                                    double min_nodes_per_orbital = 0.0);
+                                    double min_nodes_per_orbital = 0.0, bool apply_screen = false);
 
     /// sum_i occ_i psi_i^2, compressed, with the process map of `like`; psi is kept
     functionT device_density(World& world, DeviceFunctions& psi, const tensorT& occ, const functionT& like);

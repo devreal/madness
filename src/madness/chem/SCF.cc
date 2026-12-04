@@ -3977,7 +3977,7 @@ void SCF::solve_simple(World& world) {
                 {
                     DeviceRange range("HF exchange (device)");
                     Kpsi_d = device_exchange(world, amo_d, param.lo(), device_operator_cache(), exchange_tile,
-                                             tile_min_nodes(amo_d));
+                                             tile_min_nodes(amo_d), param.hfex_apply_screen());
                 }
                 END_TIMER(world, "HF exchange (device)");
                 if (validate_mra_ttg) {
@@ -3990,6 +3990,8 @@ void SCF::solve_simple(World& world) {
                     K.set_batch_granularity(param.hfex_granularity());
                     K.set_accumulation_mode(param.hfex_accumulation());
                     K.set_cost_aware_assignment(param.hfex_cost_aware());
+                    K.set_apply_screen(param.hfex_apply_screen());
+                    K.set_mo_order(param.hfex_mo_order());
                     Kref = K(amo);
                     validate_device_functions(world, Kref, Kpsi_d, amo.front(), "exchange K psi");
                 }

@@ -46,7 +46,7 @@ namespace {
 
 /// dop(in), compressed and truncated with tol unless tol == 0
 DeviceGraph::Functions add_convolution(DeviceGraph::Impl& impl, std::shared_ptr<mra::GaussianConvolutionOperator<double, 3>> dop,
-                                       DeviceGraph::Functions in, double tol) {
+                                       DeviceGraph::Functions in, double tol, DeviceConvolutionScreen screen = {}) {
     using T = double;
     auto& g = impl.g;
     const DeviceLayout layout = impl.get(in).layout;
@@ -61,7 +61,7 @@ DeviceGraph::Functions add_convolution(DeviceGraph::Impl& impl, std::shared_ptr<
     g.add(device_ops::make_nonstandard(fns, g.K, g.functiondata, impl.get(in).compressed, ns_e, "nonstandard"));
     g.add(device_ops::make_convolution(fns, g.K, ns_e, conv_e, *dop, T(FunctionDefaults<3>::get_thresh()),
                                        FunctionDefaults<3>::get_truncate_mode(), FunctionDefaults<3>::get_cell_min_width(),
-                                       "convolution"));
+                                       "convolution", std::move(screen)));
     add_compress_from_ns(g.tts, fns, g.K, g.functiondata, conv_e, out_e, tol, "recompress_convolution");
     return impl.add_functions(out_e, layout);
 }
@@ -69,7 +69,7 @@ DeviceGraph::Functions add_convolution(DeviceGraph::Impl& impl, std::shared_ptr<
 } // namespace
 
 DeviceGraph::Functions DeviceGraph::convolution(const poperatorT& op, Functions in, double tol,
-                                                DeviceOperatorCache* cache) {
+                                                DeviceOperatorCache* cache, DeviceConvolutionScreen screen) {
     std::shared_ptr<mra::GaussianConvolutionOperator<double, 3>> dop;
     if (cache) {
         for (auto& [hop, d] : cache->ops) if (hop == op) dop = d;
@@ -79,7 +79,7 @@ DeviceGraph::Functions DeviceGraph::convolution(const poperatorT& op, Functions 
         dop = std::make_shared<mra::GaussianConvolutionOperator<double, 3>>(op);
         if (cache) cache->ops.emplace_back(op, dop);
     }
-    return add_convolution(*pimpl, std::move(dop), in, tol);
+    return add_convolution(*pimpl, std::move(dop), in, tol, std::move(screen));
 }
 
 DeviceGraph::Functions DeviceGraph::convolution(const std::vector<poperatorT>& ops, Functions in, double tol,

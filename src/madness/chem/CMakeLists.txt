@@ -34,6 +34,7 @@ if (HAVE_MRA_TTG)
       device/guess.cc
       device/vnuclear.cc
       device/guess_density.cc
+      device/sup_bound.cc
       # the MRA-TTG operators the TUs above share, instantiated once (device_ops in device/common.h)
       device/ops_compress.cc
       device/ops_convolution.cc
