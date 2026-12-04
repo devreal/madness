@@ -38,8 +38,14 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#if defined(__APPLE__)
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
 #include <malloc.h>
+#endif
+#if !defined(MRA_ENABLE_HOST)   // Umpire comes with TTG only in device builds
 #include <umpire/ResourceManager.hpp>
+#endif
 #include "common.h"
 #if defined(MRA_ENABLE_CUDA) || defined(MRA_ENABLE_HIP)
 #include <parsec/utils/zone_malloc.h>
@@ -80,13 +86,24 @@ static void memory_report(int rank, const std::string& where) {
             }
         }
     }
+#if defined(__GLIBC__)
     // glibc: in use (arena blocks and mmapped ones) and free in the arenas (held, not returned)
     {
         const struct mallinfo2 mi = mallinfo2();
         os << " | malloc used " << double(mi.uordblks + mi.hblkhd) / GB << " free " << double(mi.fordblks) / GB
            << " mmapped " << double(mi.hblkhd) / GB;
     }
+#elif defined(__APPLE__)
+    // macOS, all malloc zones: in use, and held from the system but not in use; high-water mark of use
+    {
+        malloc_statistics_t ms{};
+        malloc_zone_statistics(nullptr, &ms);
+        os << " | malloc used " << double(ms.size_in_use) / GB << " free "
+           << double(ms.size_allocated - ms.size_in_use) / GB << " max used " << double(ms.max_size_in_use) / GB;
+    }
+#endif
     os << " GB\n";
+#if !defined(MRA_ENABLE_HOST)
     // Umpire: in use, held from upstream (a pool's actual size), high-water mark
     auto& rm = umpire::ResourceManager::getInstance();
     for (const auto& name : rm.getAllocatorNames()) {
@@ -99,6 +116,7 @@ static void memory_report(int rank, const std::string& where) {
         } catch (...) {
         }
     }
+#endif
 #if defined(MRA_ENABLE_CUDA) || defined(MRA_ENABLE_HIP)
     // PaRSEC's device pools: in use (zone allocator) and the cumulative counters of the device:
     // copies evicted to make room, and the bytes copied in (host to device, device to device) and out

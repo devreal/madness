@@ -164,11 +164,15 @@ struct DeviceGraph::Impl {
 /// results through the batch slots allow it, see mra::make_project_combined;
 /// MRA_TTG_PROJECT_LEVELS=1: one level)
 inline bool device_project_two_levels() {
+#if defined(MRA_ENABLE_HOST)
+    return false;   // no batch slots on the host (mra/misc/device_batch_pool.h)
+#else
     static const bool two = [] {
         const char* e = std::getenv("MRA_TTG_PROJECT_LEVELS");
         return (e == nullptr || std::atoi(e) != 1) && mra::batching_enabled() && mra::detail::results_via_slot();
     }();
     return two;
+#endif
 }
 
 /// Projects the functors fns (in the groups of layout) with thresh and truncate_mode, and
@@ -183,6 +187,7 @@ NodeEdge project_compressed(DeviceGraph::Impl& impl, const std::shared_ptr<Funct
     const double min_width = FunctionDefaults<3>::get_cell_min_width();
     RecEdge projected;
     NodeEdge compressed;
+#if !defined(MRA_ENABLE_HOST)   // make_project_combined: device backends only
     if (device_project_two_levels()) {
         ttg::Edge<mra::Key<3>, mra::CombinedReconstructedNode<double, 3>> packed(name + "-packed");
         g.add(mra::make_project_combined(impl.domain(), fns, g.K, g.functiondata, thresh, truncate_mode, min_width,
@@ -195,6 +200,7 @@ NodeEdge project_compressed(DeviceGraph::Impl& impl, const std::shared_ptr<Funct
                                                      FunctionDefaults<3>::get_truncate_mode(), min_width));
         return compressed;
     }
+#endif
     g.add(mra::make_project(impl.domain(), fns, g.K, /*max_level=*/0, g.functiondata, thresh, truncate_mode,
                             min_width, g.control, projected, name.c_str(), device_procmap(layout),
                             device_devicemap(layout), std::move(data)));
