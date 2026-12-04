@@ -88,6 +88,7 @@ endif()
 redefaultable_option(MADNESS_ENABLE_CEREAL "Support use of Cereal archives as backends for MADNESS serialization" OFF)
 redefaultable_option(MADNESS_WERROR "Treat compiler warnings as errors when compiling MADNESS's own translation units (does not propagate to consumers of installed MADNESS targets)" OFF)
 include(MADNESSWarnings)
+include(MADNESSArchitecture)
 
 # Enable optional libraries ====================================================
 
@@ -112,7 +113,8 @@ option(ENABLE_LIBUNWIND
         OFF)
 option(ENABLE_PAPI "Enables use of PAPI" OFF)
 option(ENABLE_LIBXC "Enables use of the libxc library of density functionals" ON)
-option(ENABLE_PCM "Enables use of the polarizable continuum model library" ON)
+option(ENABLE_PCM "Enables use of the polarizable continuum model library" OFF)
+option(MADNESS_FETCH_PCMSOLVER "Build PCMSolver from source when ENABLE_PCM is on and no installed copy is found" ON)
 option(ENABLE_INTEGRATORXX "Enables use of the IntegratorXX for building DFT quadrature grids" ON)
 option(ENABLE_DFTD3 "Enables use of simple-dftd3 for empirical dispersion corrections (DFT-D3)" ON)
 option(ENABLE_PYTHON "Enables Python bindings via pybind11" OFF)
@@ -199,7 +201,7 @@ set(MADNESS_USE_GENTENSOR ${ENABLE_GENTENSOR} CACHE BOOL
     "enables use of MRA Function compression that allows computing in 6 dimensions")
 
 if(ENABLE_GENTENSOR)
-  add_definitions(-DUSE_GENTENSOR)
+  add_definitions(-DENABLE_GENTENSOR)
 endif()
 set(TENSOR_USE_GENTENSOR ${ENABLE_GENTENSOR} CACHE BOOL "enable generic tensors")
 
@@ -692,6 +694,9 @@ include(${PROJECT_SOURCE_DIR}/cmake/modules/FindOrFetchNlohmannJson.cmake)
 if (NOT MADNESS_BUILD_MADWORLD_ONLY OR MADNESS_BUILD_LIBRARIES_ONLY)
   include(external/lapack.cmake)
   include(external/libxc.cmake)
+  # N.B. no add_feature_info() for PCM: external/pcm.cmake registers PCMSolver
+  # with FeatureSummary as a *package*, so it is reported alongside the other
+  # optional dependencies rather than among MADNESS's own on/off switches.
   include(external/pcm.cmake)
   include(external/integratorxx.cmake)
   include(external/dftd3.cmake)
@@ -726,8 +731,10 @@ add_dependencies(everything madness-libraries)
 
 include_directories(${PROJECT_SOURCE_DIR}/src ${PROJECT_BINARY_DIR}/src)
 # make nlohmann/json.hpp visible to every in-tree target's sources (the MAD*-obj
-# object libraries do not inherit usage requirements through target linkage)
-include_directories($<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)
+# object libraries do not inherit usage requirements through target linkage);
+# SYSTEM so this external prefix is searched after in-tree -I paths and cannot
+# shadow bundled headers (e.g. a conda prefix that also ships gtest)
+include_directories(SYSTEM $<TARGET_PROPERTY:nlohmann_json::nlohmann_json,INTERFACE_INCLUDE_DIRECTORIES>)
 set(CMAKE_INCLUDE_CURRENT_DIR_IN_INTERFACE TRUE)
 set(CMAKE_INCLUDE_CURRENT_DIR TRUE)
 include(CTest)

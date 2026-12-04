@@ -40,7 +40,10 @@
 
 */
 
+#include <algorithm>
+#include <cstring>
 #include <functional>
+#include <limits>
 #include <set>
 #include <map>
 #include <vector>
@@ -595,6 +598,7 @@ namespace madness
         WorldContainerImpl(); // Inhibit default constructor
 
         std::shared_ptr<WorldDCPmapInterface<keyT>> pmap; ///< Function/class to map from keys to owning process
+        bool rank_replication_complete_ = false;          ///< True if the last replicate() completed and no reset followed
         const ProcessID me;                               ///< My MPI rank
         internal_containerT local;                        ///< Locally owned data
         std::vector<keyT> *move_list;                     ///< Tempoary used to record data that needs redistributing
@@ -636,6 +640,34 @@ namespace madness
             //            ref.reset(); // Matching inc() in find() where ref was made
         }
 
+        /// Handles const find request
+        void find_const_handler(ProcessID requestor, const keyT &key, const RemoteReference<FutureImpl<const_iterator>> &ref)
+        {
+            internal_iteratorT r = local.find(key);
+            if (r == local.end())
+            {
+                this->send(requestor, &implT::find_const_failure_handler, ref);
+            }
+            else
+            {
+                this->send(requestor, &implT::find_const_success_handler, ref, *r);
+            }
+        }
+
+        /// Handles successful const find response
+        void find_const_success_handler(const RemoteReference<FutureImpl<const_iterator>> &ref, const pairT &datum)
+        {
+            FutureImpl<const_iterator> *f = ref.get();
+            f->set(const_iterator(datum));
+        }
+
+        /// Handles unsuccessful const find response
+        void find_const_failure_handler(const RemoteReference<FutureImpl<const_iterator>> &ref)
+        {
+            FutureImpl<const_iterator> *f = ref.get();
+            f->set(const_iterator(local.end()));
+        }
+
     public:
         WorldContainerImpl(World &world,
                            const std::shared_ptr<WorldDCPmapInterface<keyT>> &pm,
@@ -662,28 +694,52 @@ namespace madness
 
         void reset_pmap_to_local()
         {
+            rank_replication_complete_ = false;
             pmap->deregister_callback(this);
             pmap.reset(new WorldDCLocalPmap<keyT>(this->get_world()));
             pmap->register_callback(this);
         }
 
-        /// replicates this WorldContainer on all ProcessIDs and generates a
-        /// ProcessMap where all nodes are local
+        /// Replicates this WorldContainer on every ProcessID.
+        ///
+        /// This call is collective, and every rank must call it in the same order.
+        /// If no rank called clear(), reset the pmap, or redistributed after the
+        /// last completed call, this call sends no data. A requested fence still
+        /// occurs. This call does not reconcile replicas, so per-key changes must
+        /// be the same on every rank.
+        ///
+        /// A rank runs queued tasks while it waits in a broadcast. These tasks must
+        /// not change this container until the call returns. If a task erases a key
+        /// on the root, MADNESS_CHECK throws on that rank, and the other ranks wait.
         void replicate(bool fence) {
             World &world = this->get_world();
+
+            // clear() is local, so the ranks can disagree about the flag. All ranks
+            // take the fast path only if all ranks agree.
+            int complete = rank_replication_complete_ ? 1 : 0;
+            world.gop.min(complete);
+            if (complete) {
+                MADNESS_CHECK(pmap->distribution_type() == RankReplicated);
+                if (fence) world.gop.fence();
+                return;
+            }
+
             pmap->deregister_callback(this);
             pmap.reset(new WorldDCLocalPmap<keyT>(world));
             pmap->register_callback(this);
 
             do_replicate(world);
+            rank_replication_complete_ = true;
             if (fence) world.gop.fence();
         }
 
-        /// replicates this WorldContainer on all hosts and generates a
-        /// ProcessMap where all nodes are host-local (not rank-local)
-        /// will always fence
+        /// Replicates this WorldContainer on all hosts, one ProcessID per host.
+        ///
+        /// The new pmap is host-local, not rank-local. This call always fences.
+        /// Queued tasks must not change this container until the call returns.
         void replicate_on_hosts(bool fence) {
             MADNESS_CHECK(fence);
+            rank_replication_complete_ = false;
 
             /// print in rank-order
 //            auto oprint = [&](World& world, auto &&... args) {
@@ -798,6 +854,11 @@ namespace madness
         }
 
         void do_replicate(World& world) {
+            // Received entries go to a side buffer, not into local, so each
+            // rank broadcasts only the entries it held on entry and every entry
+            // is sent exactly once. Inserting as we go would make later roots
+            // re-broadcast what they received from earlier ones.
+            std::vector<pairT> received;
             for (ProcessID rank = 0; rank < world.size(); rank++)
             {
                 if (rank == world.rank())
@@ -817,16 +878,19 @@ namespace madness
                 {
                     size_t sz = 0;
                     world.gop.broadcast_serializable(sz, rank);
+                    received.reserve(received.size() + sz);
                     for (size_t i = 0; i < sz; i++)
                     {
                         keyT key{};
                         valueT value{};
                         world.gop.broadcast_serializable(key, rank);
                         world.gop.broadcast_serializable(value, rank);
-                        insert(pairT(key, value));
+                        received.emplace_back(std::move(key), std::move(value));
                     }
                 }
             }
+            for (auto& datum : received)
+                insert(datum);
         }
 
         const hashfunT &get_hash() const { return local.get_hash(); }
@@ -901,6 +965,7 @@ namespace madness
 
         void clear()
         {
+            rank_replication_complete_ = false;
             local.clear();
         }
 
@@ -961,13 +1026,17 @@ namespace madness
 
         Future<const_iterator> find(const keyT &key) const
         {
-            // Ugliness here to avoid replicating find() and
-            // associated handlers for const.  Assumption is that
-            // const and non-const iterators are identical except for
-            // const attribute ... at some point probably need to do
-            // the right thing.
-            Future<iterator> r = const_cast<implT *>(this)->find(key);
-            return *(Future<const_iterator> *)(&r);
+            ProcessID dest = owner(key);
+            if (dest == me)
+            {
+                return Future<const_iterator>(const_iterator(local.find(key)));
+            }
+            else
+            {
+                Future<const_iterator> result;
+                this->send(dest, &implT::find_const_handler, me, key, result.remote_ref(this->get_world()));
+                return result;
+            }
         }
 
         Future<iterator> find(const keyT &key)
@@ -1091,6 +1160,7 @@ namespace madness
         // First phase of redistributions changes pmap and makes list of stuff to move
         void redistribute_phase1(const std::shared_ptr<WorldDCPmapInterface<keyT>> &newpmap)
         {
+            rank_replication_complete_ = false;
             pmap = newpmap;
             move_list = new std::vector<keyT>();
             for (typename internal_containerT::iterator iter = local.begin(); iter != local.end(); ++iter)
@@ -1149,6 +1219,7 @@ namespace madness
         /// to move by destination. Quiescent window required.
         void redistribute_coalesced_phase1(const std::shared_ptr<WorldDCPmapInterface<keyT>> &newpmap)
         {
+            rank_replication_complete_ = false;
             pmap->deregister_callback(this);
             pmap = newpmap;
             pmap->register_callback(this);
@@ -1349,7 +1420,10 @@ namespace madness
             return p;
         }
 
-        /// replicates this WorldContainer on all ProcessIDs
+        /// Replicates this WorldContainer on all ProcessIDs.
+        ///
+        /// This call is collective. Queued tasks must not change this container
+        /// until the call returns. See WorldContainerImpl::replicate().
         void replicate(bool fence = true)
         {
             p->replicate(fence);
@@ -2320,42 +2394,54 @@ namespace madness
                 //     }
                 // }
 
-                // Gather all buffers to process 0
-                // first gather all of the sizes and counts to a vector in process 0
-                const int size = local_size;
-                std::vector<int> sizes(world->size());
-                MPI_Gather(&size, 1, MPI_INT, sizes.data(), 1, MPI_INT, 0, world->mpi.comm().Get_mpi_comm());
+                // Gather all per-rank buffers to process 0, then write them out
+                // contiguously. A single rank's buffer (local_size) and the grand
+                // total can both exceed INT_MAX, so all sizes/offsets are size_t and
+                // the point-to-point transfers are chunked to stay within the INT_MAX
+                // limit of one MPI message. (The old code used int sizes/offsets and a
+                // single MPI_Gatherv, which overflowed to a negative size and threw
+                // std::bad_alloc once a function's serialized container exceeded 2 GiB.)
                 world->gop.sum(count); // just need total number of elements
 
-                // print("time 3",wall_time());
-                //  build the cumulative sum of sizes
-                std::vector<int> offsets(world->size());
-                offsets[0] = 0;
-                for (int i = 1; i < world->size(); ++i)
-                    offsets[i] = offsets[i - 1] + sizes[i - 1];
-                size_t total_size = offsets.back() + sizes.back();
-                // if (world->rank() == 0)
-                    // print("total_size", total_size);
+                // largest payload sent through a single SafeMPI message (leave headroom
+                // below INT_MAX for any per-message overhead), mirroring worldrmi.
+                constexpr std::size_t max_msg =
+                    static_cast<std::size_t>(std::numeric_limits<int>::max()) - (std::size_t(1) << 20);
+                const Tag gather_tag = world->mpi.unique_tag();
 
-                // print("time 4",wall_time());
-                // gather the vector of data v from each process to process 0
-                unsigned char *all_data = 0;
                 if (world->rank() == 0)
                 {
-                    all_data = new unsigned char[total_size];
-                }
-                MPI_Gatherv(buf, local_size, MPI_BYTE, all_data, sizes.data(), offsets.data(), MPI_BYTE, 0, world->mpi.comm().Get_mpi_comm());
+                    // collect every rank's buffer size (size_t, no truncation)
+                    std::vector<std::size_t> sizes(world->size(), 0);
+                    sizes[0] = local_size;
+                    for (ProcessID p = 1; p < world->size(); ++p)
+                        world->mpi.Recv(sizes[p], p, gather_tag);
 
-                wall1 = wall_time();
-                // if (world->rank() == 0)
-                    // printf("time in gather+gatherv: %8.4fs\n", wall1 - wall0);
-                wall0 = wall1;
+                    std::size_t total_size = 0;
+                    for (ProcessID p = 0; p < world->size(); ++p)
+                        total_size += sizes[p];
 
-                delete[] buf;
+                    unsigned char *all_data = new unsigned char[total_size];
 
-                // print("time 5",wall_time());
-                if (world->rank() == 0)
-                {
+                    // rank 0's own buffer goes first
+                    if (local_size > 0)
+                        std::memcpy(all_data, buf, local_size);
+                    std::size_t offset = local_size;
+
+                    // then receive each remote rank's buffer, chunked to <= max_msg
+                    for (ProcessID p = 1; p < world->size(); ++p)
+                    {
+                        std::size_t received = 0;
+                        while (received < sizes[p])
+                        {
+                            const std::size_t n = std::min(sizes[p] - received, max_msg);
+                            world->mpi.Recv(all_data + offset + received, long(n), p, gather_tag);
+                            received += n;
+                        }
+                        offset += sizes[p];
+                    }
+                    delete[] buf;
+
                     auto &localar = ar.local_archive();
                     localar & magic & 1; // 1 client
                     // localar & t;
@@ -2363,14 +2449,23 @@ namespace madness
                     localar & -magic &(unsigned long)(count);
                     localar.store(all_data, total_size);
                     ArchivePrePostImpl<localarchiveT, dcT>::postamble_store(localar);
-                    wall1 = wall_time();
-                    // if (world->rank() == 0)
-                        // printf("time in final copy on node 0: %8.4fs\n", wall1 - wall0);
 
                     delete[] all_data;
                 }
+                else
+                {
+                    // tell rank 0 how many bytes we hold, then send them chunked
+                    world->mpi.Send(local_size, 0, gather_tag);
+                    std::size_t sent = 0;
+                    while (sent < local_size)
+                    {
+                        const std::size_t n = std::min(local_size - sent, max_msg);
+                        world->mpi.Send(buf + sent, long(n), 0, gather_tag);
+                        sent += n;
+                    }
+                    delete[] buf;
+                }
                 world->gop.fence();
-                // print("time 6",wall_time());
             }
         };
 

@@ -493,6 +493,35 @@ namespace madness {
     }
 
 
+    /// return a matrix that orthonormalizes the vectors v_ortho = transform(world,v,result);
+    template<typename T>
+    Tensor<T> orthonormalize_symmetric_matrix(Tensor<T> ovlp) {
+
+        int n=ovlp.dim(0);
+        Tensor<T> U;
+        Tensor< typename Tensor<T>::scalar_type > s;
+        syev(ovlp, U, s);
+
+        // transform s to s^{-1/2} in-place
+        for(size_t i = 0; i < n; ++i) {
+            const auto s_i = s(i);
+            s(i) = 1.0 / sqrt(s_i);
+        }
+
+        // save Ut before U gets modified with s^{-1/2}
+        const Tensor<T> Ut = conj_transpose(U);
+
+        for(size_t i = 0; i < n; ++i){
+            for(size_t j = 0; j < n; ++j){
+                U(i, j) = U(i, j) * s(j);
+            }
+        }
+
+        Tensor<T> X = inner(U, Ut, 1, 0);
+        return X;
+    }
+
+
     /// symmetric orthonormalization (see e.g. Szabo/Ostlund)
 
     /// @param[in] the vector to orthonormalize
@@ -555,6 +584,52 @@ namespace madness {
     	return orthonormalize_symmetric(v, ovlp, lindep);
     }
 
+    /// compute the transformation matrix for canonical orthonormalization (see e.g. Szabo/Ostlund)
+
+    /// @param[in] overlap matrix
+    /// @param[in] lindep	linear dependency threshold relative to largest eigenvalue
+    /// @return the transformation matrix, i.e. the matrix U in the canonical orthonormalization,
+    ///         such that transform(world,v,U) gives the orthonormalized vector
+    template<typename T, std::size_t NDIM>
+    Tensor<T> canonical_orthonormalization_matrix(World& world, const Tensor<T> ovlp, double lindep = 1e-12) {
+        Tensor<T> U;
+        Tensor<typename Tensor<T>::scalar_type> s;
+        syev(ovlp, U, s);
+        lindep *= s(s.size() - 1);  // eigenvalues are in ascending order
+        const size_t n = ovlp.dim(0);
+
+        // transform s to s^{-1/2} in-place
+    	size_t rank = 0, nlindep = 0;
+    	for(size_t i = 0; i < n; ++i) {
+            const auto s_i = s(i);
+    		if (s_i > lindep) {
+            s(i) = 1.0 / sqrt(s_i);
+        		rank++;
+    		} else {
+    		    nlindep++;
+    		}
+    	}
+    	MADNESS_ASSERT(size_t(nlindep + rank) == n);
+
+        // remove linearly dependent vectors and values
+        if (nlindep > 0) {
+            if (world.rank() == 0)
+                print("Linear dependencies detected: removed ", nlindep,
+                      " functions, rank = ", rank, s(nlindep),s(n-1));
+            U = U(_, Slice(nlindep, -1));
+            s = s(Slice(nlindep, -1));
+        }
+
+        // modify U in-place, U is now transformation matrix (U * s^{-1/2})
+    	for(size_t i = 0; i < n; ++i){
+    		for(size_t j = 0; j < rank; ++j){
+                U(i, j) = U(i, j) * s(j);
+            }
+        }
+
+        return U;
+    }
+
     /// canonical orthonormalization (see e.g. Szabo/Ostlund)
     /// @param[in] the vector to orthonormalize
     /// @param[in] overlap matrix
@@ -564,45 +639,10 @@ namespace madness {
     		const std::vector<Function<T,NDIM> >& v,
 			const Tensor<T>& ovlp,
 			double lindep = 1e-12) {
+
     	if(v.empty()) return v;
-
         World& world = v.front().world();
-        const size_t n = v.size();
-
-    	Tensor<T> U;
-    	Tensor< typename Tensor<T>::scalar_type > s;
-    	syev(ovlp, U, s);
-    	lindep *= s(s.size() - 1);  // eigenvalues are in ascending order
-
-    	// transform s to s^{-1/2} in-place
-    	size_t rank = 0, nlindep = 0;
-    	for(size_t i = 0; i < n; ++i) {
-            const auto s_i = s(i);
-    		if (s_i > lindep) {
-    			s(i) = 1.0 / sqrt(s_i);
-        		rank++;
-    		} else {
-    			nlindep++;
-    		}
-    	}
-    	MADNESS_ASSERT(size_t(nlindep + rank) == n);
-
-        // remove linearly dependent vectors and values
-        if (nlindep > 0) {
-            if (world.rank() == 0)
-                print("Linear dependencies detected: removed ", nlindep,
-                      " functions, rank = ", rank);
-            U = U(_, Slice(nlindep, -1));
-            s = s(Slice(nlindep, -1));
-        }
-
-        // modify U in-place, U is now transformation matrix (U * s^{-1/2})
-    	for(size_t i = 0; i < n; ++i){
-    		for(size_t j = 0; j < rank; ++j){
-    			U(i, j) = U(i, j) * s(j);
-    		}
-    	}
-
+        Tensor<T> U = canonical_orthonormalization_matrix<T,NDIM>(world, ovlp, lindep);
     	return transform(world, v, U);
     }
 
@@ -678,11 +718,20 @@ namespace madness {
     	for(integer i=0;i<rank;++i){
     		pv[i]=v[piv[i]];
     	}
+        // no need to invert all of ovlp, only the upper left rank x rank block
+        // ex. with a (3,3) matrix ovlp with rank=2
+        //  | i >  L_{ir}
+        // (1 2 3) (a b // 0 c // 0 0) = ( a + 2b )
     	ovlp=ovlp(Slice(0,rank-1),Slice(0,rank-1));
 
-    	Tensor<T> L = transpose(ovlp);
+        // result = |i~> = sum_r |i> U_{ir}^(-1)
+        // with <i~|j~> = sum_{r} U_{ir}^(-1) <i|j> U_{jp}^(-1)
+        //              = sum_{r} U_{ir}^(-1) (U^T U)_{ij} U_{jr}^(-1)
+        //              = sum_{r} U_{ir}^(-1) U_{ip} U_{jp} U_{jp}^(-1)
+        //              = delta_{ij}        // has matrix dimension (r,r)
+    	Tensor<T> L = transpose(ovlp);      // fbischoff thinks the transpose is not necessary here
     	Tensor<T> Linv = inverse(L);
-    	Tensor<T> U = transpose(Linv);
+    	Tensor<T> U = transpose(Linv);      // fbischoff thinks the transpose is not necessary here
 
     	World& world=v.front().world();
     	return transform(world, pv, U);
@@ -2041,13 +2090,20 @@ namespace madness {
     }
 
 
-    /// Applies an operator to a vector of functions --- q[i] = apply(op,f[i])
+    /// Applies an operator to a vector of functions, screened by where each result is needed --- q[i] = apply(op,f[i])
+
+    /// `screens[i]` bounds the size, per box, of what q[i] will be multiplied with (apply_screen_t,
+    /// applyscreen.h); the tasks of the i-th apply carry it and FunctionImpl::do_apply reads it for
+    /// every destination box. An empty vector applies without a screen.
     template <typename T, typename R, std::size_t NDIM, std::size_t KDIM>
     std::vector< Function<TENSOR_RESULT_TYPE(T,R), NDIM> >
     apply(World& world,
           const SeparatedConvolution<T,KDIM>& op,
-          const std::vector< Function<R,NDIM> > f) {
+          const std::vector< Function<R,NDIM> > f,
+          const std::vector<apply_screen_t<NDIM>>& screens) {
         PROFILE_BLOCK(Vapply);
+        MADNESS_CHECK_THROW(screens.empty() or screens.size() == f.size(),
+                            "apply: one screen per function, or none");
 
         std::vector< Function<R,NDIM> >& ncf = *const_cast< std::vector< Function<R,NDIM> >* >(&f);
         bool print_timings=(NDIM==6) and (world.rank()==0) and op.print_timings;
@@ -2060,7 +2116,8 @@ namespace madness {
 
         std::vector< Function<TENSOR_RESULT_TYPE(T,R), NDIM> > result(f.size());
         for (unsigned int i=0; i<f.size(); ++i) {
-            result[i] = apply_only(op, f[i], false);
+            result[i] = apply_only(op, f[i], false,
+                                   screens.empty() ? apply_screen_t<NDIM>() : screens[i]);
         }
 
         world.gop.fence();
@@ -2085,6 +2142,15 @@ namespace madness {
         reconstruct(world, result);
 
         return result;
+    }
+
+    /// Applies an operator to a vector of functions --- q[i] = apply(op,f[i])
+    template <typename T, typename R, std::size_t NDIM, std::size_t KDIM>
+    std::vector< Function<TENSOR_RESULT_TYPE(T,R), NDIM> >
+    apply(World& world,
+          const SeparatedConvolution<T,KDIM>& op,
+          const std::vector< Function<R,NDIM> > f) {
+        return apply(world, op, f, std::vector<apply_screen_t<NDIM>>());
     }
 
     /// Normalizes a vector of functions --- v[i] = v[i].scale(1.0/v[i].norm2())
@@ -2131,9 +2197,14 @@ namespace madness {
 
     // gives back the size in GB
     template <typename T, std::size_t NDIM>
-    double get_size(World& world, const std::vector< Function<T,NDIM> >& v){
+    double get_size(World& world, const std::vector< Function<T,NDIM> >& v) {
+        return get_size(v);
+    }
 
-    	if (v.empty()) return 0.0;
+    // gives back the size in GB
+    template <typename T, std::size_t NDIM>
+    double get_size(const std::vector< Function<T,NDIM> >& v) {
+        if (v.empty()) return 0.0;
 
     	const double d=sizeof(T);
         const double fac=1024*1024*1024;
@@ -2436,17 +2507,25 @@ namespace madness {
 
 
 
-    /// shorthand div operator
+    /// which first derivative the div_* variants use
+
+    /// abgv is the default ABGV operator; bspline and ble are the smoothing
+    /// first derivatives, cf. Derivative::set_bspline1() and set_ble1() and the
+    /// grad_bspline_one() / grad_ble_one() gradients.
+    enum class DerivMethod { abgv, bspline, ble };
+
+    /// shorthand div operator, with a choice of first derivative
 
     /// returns the dot product of nabla with a vector f
-    /// @param[in]  f       the vector of functions on which the div operator works on
-    /// @param[in]  refine  refinement before diff'ing makes the result more accurate
+    /// @param[in]  v       the vector of functions on which the div operator works on
+    /// @param[in]  method  which first derivative to use
+    /// @param[in]  do_refine  refinement before diff'ing makes the result more accurate
     /// @param[in]  fence   fence after completion; currently always fences
-    /// @return     the vector \frac{\partial}{\partial x_i} f
+    /// @return     the divergence \sum_i \frac{\partial}{\partial x_i} v_i
     /// TODO: add this to operator fusion
     template <typename T, std::size_t NDIM>
-    Function<T,NDIM> div(const std::vector<Function<T,NDIM> >& v,
-            bool do_refine=false, bool fence=true) {
+    Function<T,NDIM> div_deriv(const std::vector<Function<T,NDIM> >& v,
+            const DerivMethod method, bool do_refine=false, bool fence=true) {
 
         MADNESS_ASSERT(v.size()>0);
         World& world=v[0].world();
@@ -2456,10 +2535,44 @@ namespace madness {
         std::vector< std::shared_ptr< Derivative<T,NDIM> > > grad=
                 gradient_operator<T,NDIM>(world);
 
+        // read in new coeff for each operator, as grad_bspline_one()/grad_ble_one() do
+        if (method==DerivMethod::bspline)
+            for (unsigned int i=0; i<NDIM; ++i) (*grad[i]).set_bspline1();
+        else if (method==DerivMethod::ble)
+            for (unsigned int i=0; i<NDIM; ++i) (*grad[i]).set_ble1();
+
         std::vector<Function<T,NDIM> > result(NDIM);
         for (size_t i=0; i<NDIM; ++i) result[i]=apply(*(grad[i]),v[i],false);
         world.gop.fence();
         return sum(world,result,fence);
+    }
+
+    /// div with the ABGV derivative
+    template <typename T, std::size_t NDIM>
+    Function<T,NDIM> div_abgv(const std::vector<Function<T,NDIM> >& v,
+            bool do_refine=false, bool fence=true) {
+        return div_deriv(v,DerivMethod::abgv,do_refine,fence);
+    }
+
+    /// div with the b-spline smoothing first derivative
+    template <typename T, std::size_t NDIM>
+    Function<T,NDIM> div_bspline(const std::vector<Function<T,NDIM> >& v,
+            bool do_refine=false, bool fence=true) {
+        return div_deriv(v,DerivMethod::bspline,do_refine,fence);
+    }
+
+    /// div with the BLE smoothing first derivative
+    template <typename T, std::size_t NDIM>
+    Function<T,NDIM> div_ble(const std::vector<Function<T,NDIM> >& v,
+            bool do_refine=false, bool fence=true) {
+        return div_deriv(v,DerivMethod::ble,do_refine,fence);
+    }
+
+    /// shorthand div operator, with the default (ABGV) derivative
+    template <typename T, std::size_t NDIM>
+    Function<T,NDIM> div(const std::vector<Function<T,NDIM> >& v,
+            bool do_refine=false, bool fence=true) {
+        return div_abgv(v,do_refine,fence);
     }
 
     /// shorthand rot operator

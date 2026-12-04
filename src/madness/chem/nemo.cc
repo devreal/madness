@@ -50,6 +50,7 @@
 #include<madness/chem/pointgroupsymmetry.h>
 #include<madness/chem/BSHApply.h>
 #include<madness/chem/localizer.h>
+#include<madness/chem/population.h>
 #include <madness/mra/macrotaskq.h>
 #include <madness/mra/memory_measurement.h>
 #include <limits>
@@ -88,6 +89,8 @@ class atomic_attraction : public FunctionFunctorInterface<double, 3> {
   const size_t iatom;
 
 public:
+  using FunctionFunctorInterface<double,3>::operator();
+
   atomic_attraction(const Molecule &mol, const size_t iatom1)
       : molecule(mol), iatom(iatom1) {}
 
@@ -161,7 +164,7 @@ Nemo::Nemo(World &world, const commandlineparser &parser)
                       std::to_string(get_nemo_param().ncf().second);
 
   if (do_pcm())
-    pcm = PCM(world, this->molecule(), get_calc_param().pcm_data(), true);
+    pcm = PCM(world, this->molecule(), calc->pcm_param, true);
   symmetry_projector = projector_irrep(get_calc_param().pointgroup())
                            .set_ordering("keep")
                            .set_verbosity(0)
@@ -173,8 +176,8 @@ Nemo::Nemo(World &world, const commandlineparser &parser)
 
 Nemo::Nemo(World &world, const CalculationParameters &param,
            const NemoCalculationParameters &nemo_param,
-           const Molecule &molecule)
-    : NemoBase(world), calc(std::make_shared<SCF>(world, param, molecule)),
+           const Molecule &molecule, const PCMParameters &pcm_param)
+    : NemoBase(world), calc(std::make_shared<SCF>(world, param, molecule, pcm_param)),
       nemo_param(nemo_param), coords_sum(-1.0), ac(world, calc) {
 
   // amo holds the regularized F = psi/R, not psi. Tell the SCF that owns the
@@ -185,7 +188,7 @@ Nemo::Nemo(World &world, const CalculationParameters &param,
                       std::to_string(get_nemo_param().ncf().second);
 
   if (do_pcm())
-    pcm = PCM(world, this->molecule(), get_calc_param().pcm_data(), true);
+    pcm = PCM(world, this->molecule(), calc->pcm_param, true);
   symmetry_projector = projector_irrep(get_calc_param().pointgroup())
                            .set_ordering("keep")
                            .set_verbosity(0)
@@ -308,16 +311,21 @@ double Nemo::value(const Tensor<double> &x) {
     }
   }
 
-  // save the converged orbitals and nemos
-  for (std::size_t imo = 0; imo < calc->amo.size(); ++imo) {
-    save(calc->amo[imo], "nemo" + stringify(imo));
+  // the per-orbital nemo files and the densities follow the deck's `save`, like the
+  // SCF archive: one file per orbital through rank 0 takes minutes on a parallel
+  // file system at a few hundred orbitals, and save_mos already holds the nemos
+  if (get_calc_param().save()) {
+    for (std::size_t imo = 0; imo < calc->amo.size(); ++imo)
+      save(calc->amo[imo], "nemo" + stringify(imo));
   }
 
   // compute the dipole moment
   const real_function_3d rhonemo = 2.0 * make_density(calc->aocc, calc->amo);
   const real_function_3d rho = (R_square * rhonemo);
-  save(rho, "rho");
-  save(rhonemo, "rhonemo");
+  if (get_calc_param().save()) {
+    save(rho, "rho");
+    save(rhonemo, "rhonemo");
+  }
   Tensor<double> dipole = calc->dipole(world, rho);
 
   if (world.rank() == 0)
@@ -350,9 +358,23 @@ nlohmann::json Nemo::analyze() const {
   pr.dipole = dipole;
   pr.gradient = grad;
 
+  // atomic charges by the schemes of the population key (none: empty)
+  const nlohmann::json pop = population_analysis();
+  if (not pop.empty())
+    pr.populations = pop;
+
   t.end("Nemo::analyze");
 
   return pr.to_json();
+}
+
+nlohmann::json Nemo::population_analysis() const {
+  const population::PopulationAnalysis pa(world, calc->molecule, calc->param);
+  if (not pa.requested())
+    return {};
+  // the nemos are orthonormal in the metric R^2 (closed shell), so the orbitals R*nemo are
+  // orthonormal in the ordinary one
+  return pa.analyze(mul(world, R, calc->amo), calc->aocc);
 }
 
 /// localize the nemo orbitals according to Pipek-Mezey or Foster-Boys
@@ -360,7 +382,8 @@ vecfuncT Nemo::localize(const vecfuncT &nemo, const double dconv,
                         const bool randomize) const {
 
   Localizer localizer(world, get_calc()->aobasis, molecule(), get_calc()->ao);
-  localizer.set_metric(ncf->function())
+  // R is the cached projection; ncf->function() would project it again every iteration
+  localizer.set_metric(R)
       .set_method(calc->param.localize_method());
 
   MolecularOrbitals<double, 3> mo(nemo, calc->aeps, {}, calc->aocc, calc->aset);
@@ -384,18 +407,28 @@ std::shared_ptr<Fock<double, 3>> Nemo::make_fock_operator() const {
   fock->add_operator("T", std::make_shared<Kinetic<double, 3>>(world));
   if (calc->xc.hf_exchange_coefficient() > 0.0) {
     // The algorithm comes from the input rather than ExchangeImpl's built-in default, which this
-    // site used to take, ignoring the parameter. Only `multiworld` stores bra and ket apart, which
-    // is what nemo's asymmetric operands need before the triangle is usable -- see
-    // compute_nemo_potentials for why the exchange is symmetric even though the operands are not.
+    // site used to take, ignoring the parameter. This operator is applied to whatever its caller
+    // passes (the CIS: response vectors against the occupied bra), which the symmetric tiling cannot
+    // do; nemo's own SCF builds its symmetric exchange in compute_nemo_potentials.
     const auto alg = Exchange<double, 3>::string2algorithm(get_calc_param().hfexalg());
     Exchange<double, 3> K = Exchange<double, 3>(world, this, ispin)
                                 .set_algorithm(alg)
-                                .set_symmetric(alg == Exchange<double, 3>::multiworld_efficient)
+                                .set_symmetric(false)
+                                .set_apply_screen(get_calc_param().hfex_apply_screen())
                                 .set_printlevel(get_calc_param().print_level());
     fock->add_operator("K", {-1.0, std::make_shared<Exchange<double, 3>>(K)});
   }
   if (calc->xc.is_dft()) {
     XCOperator<double, 3> xcoperator(world, this, ispin);
+    // A meta-gga's xc contribution is not a multiplicative potential, so it
+    // cannot be registered as a LocalPotentialOperator the way the rungs below
+    // it are. The ground-state SCF does not come through here -- it uses
+    // compute_nemo_potentials, which does handle the term -- so refuse rather
+    // than hand back a Fock operator that silently drops it.
+    MADNESS_CHECK_THROW(not xcoperator.has_tau_term(),
+        "Nemo::make_fock_operator: a meta-gga cannot be expressed as a "
+        "multiplicative operator; register the XCOperator itself, or add a "
+        "second operator for the non-multiplicative term");
     real_function_3d xc_pot = xcoperator.make_xc_potential();
 
     // compute the asymptotic correction of exchange-correlation potential
@@ -437,8 +470,9 @@ tensorT Nemo::compute_fock_matrix(const vecfuncT &nemo,
   vecfuncT R2nemo = mul(world, R_square, nemo);
   truncate(world, R2nemo);
 
-  // compute potentials the Fock matrix: J - K + Vnuc
-  compute_nemo_potentials(nemo, Jnemo, Knemo, xcnemo, pcmnemo, Unemo);
+  // compute potentials the Fock matrix: J - K + Vnuc. This caller does not
+  // implement the weak-form split, so it uses the form that never opts in.
+  compute_nemo_potentials(nemo, R2nemo, Jnemo, Knemo, xcnemo, pcmnemo, Unemo);
 
   //    vecfuncT JKUpsi=add(world, sub(world, Jnemo, Knemo), Unemo);
   vecfuncT JKUpsi = Unemo + Jnemo - Knemo;
@@ -455,6 +489,76 @@ tensorT Nemo::compute_fock_matrix(const vecfuncT &nemo,
   return 0.5 * (fock + transpose(fock));
 }
 
+namespace {
+
+/// the commuted Green's-function form of the non-multiplicative xc terms
+
+/// The orbital update needs \f$ G_i*(-2 V\psi_i) \f$, and the piece of
+/// \f$ V\psi_i \f$ that has no multiplicative representation is
+/// \f$ -\nabla\cdot\mathbf Y_i \f$. Since \f$ G \f$ is a radial convolution it
+/// commutes with the gradient, so
+/// \f[
+///   G_i*\bigl(-2(-\nabla\cdot\mathbf Y_i)\bigr) = 2\,\nabla\cdot(G_i*\mathbf Y_i),
+/// \f]
+/// and the divergence acts on \f$ G_i*\mathbf Y_i \f$, which is \f$ C^1 \f$. The
+/// jump that \f$ \mathbf Y_i \f$ inherits from the flux at every nucleus is only
+/// ever convolved, never differentiated.
+///
+/// The Green's function must be built exactly as BSHApply builds it -- same
+/// eps_in_green clamp, same lo, same bshtol -- or the two halves of the update
+/// belong to different operators.
+///
+/// The divergence is taken numerically, with the derivative named by `dft_deriv`.
+/// Moving it onto the kernel instead (GradBSHOperator gives d_a G from the same
+/// BSHFit expansion, so no numerical derivative is taken at all) looks preferable
+/// and is not: measured on LiH/PBE at 1e-8 it injects a threshold-level noise
+/// field into the update every iteration, and the trees then grow monotonically
+/// where the divergence form recovers. G*Y is C^1 and smooth, so a derivative on
+/// it is well conditioned; do_refine=false because refining before differentiating
+/// helps a flux built from projected densities and hurts one that is already the
+/// smooth output of a Green's-function apply.
+vecfuncT flux_bsh_term(const std::vector<vecfuncT> &flux, const tensorT &fock,
+                       const BSHApply<double, 3> &bsh,
+                       const std::string &dft_deriv) {
+
+  MADNESS_CHECK(not flux.empty());
+  World &world = flux[0][0].world();
+  const DerivMethod method = (dft_deriv == "bspline") ? DerivMethod::bspline
+                           : (dft_deriv == "ble")     ? DerivMethod::ble
+                                                      : DerivMethod::abgv;
+  vecfuncT result(flux.size());
+
+  for (size_t i = 0; i < flux.size(); ++i) {
+    const double e =
+        (fock.ndim() == 2) ? fock(long(i), long(i)) : fock(long(i));
+    const double mu = sqrt(-2.0 * bsh.eps_in_green(e));
+    auto G = BSHOperator3D(world, mu, bsh.lo, bsh.bshtol);
+    vecfuncT GY(3);
+    for (int axis = 0; axis < 3; ++axis) GY[axis] = apply(G, flux[i][axis]);
+    result[i] = 2.0 * div_deriv(GY, method, false);
+  }
+  truncate(world, result);
+  return result;
+}
+
+/// Applies the Green's function to Vnemo (consumed) through the SCF's executors
+/// (bsh_apply: tile / macrotask / plain, auto by topology and protocol) instead of
+/// BSHApply's whole-vector apply, which keeps the nonstandard inputs and untruncated
+/// outputs of every orbital at once. Coupling, level shift and the operator energies
+/// are BSHApply's. The orbital-energy update BSHApply would form from two more R^2
+/// products is not computed: the solver takes the energies from the Fock matrix.
+vecfuncT apply_bsh_green(World &world, SCF &calc, const BSHApply<double, 3> &bsh,
+                         const vecfuncT &nemo, const tensorT &fock, vecfuncT &Vnemo) {
+  // (T - eps_i) F_i = -2 (V F_i - sum_j F_j fock_ji), eps_i = eps_in_green(fock_ii)
+  Vnemo -= bsh.add_coupling_and_levelshift(nemo, fock);
+  scale(world, Vnemo, -2.0);
+  tensorT eps(long(nemo.size()));
+  for (long i = 0; i < eps.size(); ++i) eps(i) = bsh.eps_in_green(fock(i, i));
+  return calc.apply_bsh(world, Vnemo, eps, calc.param);
+}
+
+} // namespace
+
 /// solve the HF equations
 double Nemo::solve(const SCFProtocol &proto) {
 
@@ -470,8 +574,11 @@ double Nemo::solve(const SCFProtocol &proto) {
     MADNESS_CHECK_THROW(nemo.front().k() == FunctionDefaults<3>::get_k(),
                         "nemos are not at the current k -- set_protocol was skipped");
 
-  // NOTE that nemos are somewhat sensitive to sparse operations (why??)
-  // Therefore set all tolerance thresholds to zero, also in the mul_sparse
+  // R_square is refined at every nucleus while the nemos are local, so the dense
+  // R^2 F product descends into the union of both trees (cost ~ natom*nmo). It is
+  // screened at the SCF's vtol like moldft's V*psi; the same screening is applied
+  // to the regularized nuclear potential, the Coulomb batches, the localizer's
+  // metric product and the normalization and orthonormalization of the nemos.
 
   // apply all potentials (J, K, Vnuc) on the nemos
   vecfuncT Jnemo, Knemo, xcnemo, pcmnemo, Unemo;
@@ -484,6 +591,8 @@ double Nemo::solve(const SCFProtocol &proto) {
   real_function_3d density = real_factory_3d(world); // for testing convergence
 
   auto solver = nonlinear_vector_solver<double, 3>(world, size_to_long(nemo.size()));
+  // maxsub 0 or 1 disables the subspace (the solver's own test is maxsub == 1)
+  solver.set_maxsub(std::max(1, get_calc_param().maxsub()));
 
   // iterate the residual equations
   for (int iter = 0; iter < get_calc_param().maxiter(); ++iter) {
@@ -495,31 +604,47 @@ double Nemo::solve(const SCFProtocol &proto) {
       nemo = symmetry_projector(nemo, R_square, str_irreps);
     if (world.rank() == 0 and get_calc_param().print_level() > 9)
       print("orbital irreps", str_irreps);
-    vecfuncT R2nemo = mul(world, R_square, nemo);
+    vecfuncT R2nemo = mul_sparse(world, R_square, nemo, calc->vtol);
     truncate(world, R2nemo);
     if (iter == 0)
       solver.initialize(nemo);
 
     // compute potentials the Fock matrix: J - K + Vnuc
-    compute_nemo_potentials(nemo, Jnemo, Knemo, xcnemo, pcmnemo, Unemo);
+    std::vector<vecfuncT> xcflux;
+    tensorT fock_xc;
+    compute_nemo_potentials(nemo, R2nemo, Jnemo, Knemo, xcnemo, pcmnemo, Unemo,
+                            xcflux, fock_xc);
+    const bool weak_xc = (not xcflux.empty());
 
-    // compute the energy
-    std::vector<double> oldenergies = energies;
-    energies = compute_energy_regularized(nemo, Jnemo, Knemo, Unemo);
-    energy = energies[0];
-
-    // compute the fock matrix
+    // compute the fock matrix. Its kinetic block is built first and once: the
+    // energy below takes the kinetic term from its trace instead of
+    // differentiating the orbitals again.
     timer t_fock(world, get_calc_param().print_level() > 2);
+    Kinetic<double, 3> T(world);
+    const tensorT kinetic = T(R2nemo, nemo);
+    t_fock.tag("kinetic energy matrix");
     vecfuncT Vnemo = Unemo + Jnemo - Knemo;
     if (do_pcm())
       Vnemo += pcmnemo;
-    if (calc->xc.is_dft())
-      Vnemo += xcnemo;
+    // The Fock matrix is built from the potentials *without* xcnemo in weak
+    // form: there the xc block has no multiplicative representation and comes
+    // from XCOperator's matrix form instead. Vnemo itself still needs xcnemo,
+    // because BSH is applied to it below and it carries the multiplicative half
+    // of the split.
     tensorT fock =
         matrix_inner(world, R2nemo, Vnemo, false); // not symmetric actually
-    Kinetic<double, 3> T(world);
-    fock += T(R2nemo, nemo);
+    if (calc->xc.is_dft()) {
+      Vnemo += xcnemo;
+      if (weak_xc) fock += fock_xc;
+      else         fock += matrix_inner(world, R2nemo, xcnemo, false);
+    }
+    fock += kinetic;
     t_fock.end("compute fock matrix");
+
+    // compute the energy
+    std::vector<double> oldenergies = energies;
+    energies = compute_energy_regularized(nemo, R2nemo, Jnemo, Knemo, Unemo, kinetic);
+    energy = energies[0];
 
     // Diagonalize the Fock matrix to get the eigenvalues and eigenvectors
     if (not localized) {
@@ -540,6 +665,17 @@ double Nemo::solve(const SCFProtocol &proto) {
 
       nemo = transform(world, nemo, U, trantol(), true);
       Vnemo = transform(world, Vnemo, U, trantol(), true);
+      // the flux Y_i is a per-orbital quantity like Vnemo_i and must follow the
+      // rotation, or flux_bsh_term pairs orbital i with another orbital's flux.
+      // Rotate each Cartesian component separately: xcflux is indexed [i][axis].
+      if (weak_xc) {
+        for (int axis = 0; axis < 3; ++axis) {
+          vecfuncT Y(xcflux.size());
+          for (size_t i = 0; i < xcflux.size(); ++i) Y[i] = xcflux[i][axis];
+          Y = transform(world, Y, U, trantol(), true);
+          for (size_t i = 0; i < xcflux.size(); ++i) xcflux[i][axis] = Y[i];
+        }
+      }
       // rotate_subspace(world, U, solver, 0, nemo.size());
 
       truncate(world, nemo);
@@ -553,12 +689,21 @@ double Nemo::solve(const SCFProtocol &proto) {
     }
 
     timer t_bsh(world, get_calc_param().print_level() > 2);
+    // BSHApply supplies the coupling, level shift and operator energies; the
+    // Green's function itself goes through the SCF's executors (apply_bsh_green)
     BSHApply<double, 3> bsh_apply(world);
-    bsh_apply.metric = R_square;
-    bsh_apply.ret_value = BSHApply<double, 3>::update;
     bsh_apply.lo = get_calc()->param.lo();
     bsh_apply.levelshift = get_calc_param().orbitalshift();
-    auto [update, eps_update] = bsh_apply(nemo, fock, Vnemo);
+    // nothing past this point reads the potentials or the bra: free them so the
+    // apply window holds Vnemo and the new orbitals, not the potentials as well
+    Jnemo.clear(); Knemo.clear(); Unemo.clear(); xcnemo.clear(); pcmnemo.clear();
+    R2nemo.clear();
+    vecfuncT update = apply_bsh_green(world, *calc, bsh_apply, nemo, fock, Vnemo);
+    if (weak_xc) {
+      update += flux_bsh_term(xcflux, fock, bsh_apply,
+                              get_calc_param().dft_deriv());
+      t_bsh.tag("BSH apply (xc flux)");
+    }
     auto residual = nemo - update;
     t_bsh.tag("BSH apply");
 
@@ -622,33 +767,31 @@ double Nemo::solve(const SCFProtocol &proto) {
 /// given nemos, compute the HF energy using the regularized expressions for T
 /// and V
 std::vector<double>
-Nemo::compute_energy_regularized(const vecfuncT &nemo, const vecfuncT &Jnemo,
-                                 const vecfuncT &Knemo,
-                                 const vecfuncT &Unemo) const {
+Nemo::compute_energy_regularized(const vecfuncT &nemo, const vecfuncT &R2nemo,
+                                 const vecfuncT &Jnemo, const vecfuncT &Knemo,
+                                 const vecfuncT &Unemo,
+                                 const tensorT &kinetic) const {
   timer t(world, get_calc_param().print_level() > 2);
-
-  vecfuncT R2nemo = R_square * nemo;
-  truncate(world, R2nemo);
 
   const tensorT U = inner(world, R2nemo, Unemo);
   const double pe = 2.0 * U.sum(); // closed shell
 
-  //    real_function_3d dens=dot(world,nemo,nemo)*R_square;
-  //    double pe1=2.0*inner(dens,calc->potentialmanager->vnuclear());
-
-  // compute \sum_i <F_i | R^2 T | F_i>
+  // \sum_i <F_i | R^2 T | F_i>, closed shell: twice the trace of the kinetic
+  // block <R^2 F_i | T | F_j> the Fock matrix is built from
+  MADNESS_CHECK_THROW(kinetic.ndim() == 2 and
+                          kinetic.dim(0) == long(nemo.size()) and
+                          kinetic.dim(1) == long(nemo.size()),
+                      "kinetic matrix does not match the orbitals");
   double ke = 0.0;
-  for (int axis = 0; axis < 3; axis++) {
-    real_derivative_3d D = free_space_derivative<double, 3>(world, axis);
-    const vecfuncT dnemo = apply(world, D, nemo);
-    const vecfuncT dr2nemo = apply(world, D, R2nemo);
-    ke += 0.5 * (inner(world, dnemo, dr2nemo)).sum();
-  }
+  for (long i = 0; i < kinetic.dim(0); ++i)
+    ke += kinetic(i, i);
   ke *= 2.0; // closed shell
 
-  double ke0 = compute_kinetic_energy(nemo);
-  //    double ke1=compute_kinetic_energy1(nemo);
-  //    double ke2=compute_kinetic_energy2(nemo);
+  // the physical kinetic energy 1/2 \sum_i ||grad(R F_i)||^2 (closed shell)
+  // exceeds the regularized one by <rho_nemo R^2 | U1.U1>, U1 = -grad(R)/R;
+  // printed as a diagnostic and returned as energies[1]
+  const real_function_3d dens = dot(world, nemo, nemo) * R_square;
+  const double ke0 = ke + inner(dens, U1dotU1);
 
   const double J = inner(world, R2nemo, Jnemo).sum();
   double K = inner(world, R2nemo, Knemo).sum();
@@ -657,6 +800,11 @@ Nemo::compute_energy_regularized(const vecfuncT &nemo, const vecfuncT &Jnemo,
   double exc = 0.0;
   if (calc->xc.is_dft()) {
     XCOperator<double, 3> xcoperator(world, this, ispin);
+    // tau is an orbital functional, so it cannot be recovered from the density
+    // the constructor was handed; the operator applies the psi = R F product rule
+    // to the nemos itself
+    if (xcoperator.has_tau_term())
+      xcoperator.set_tau(nemo, calc->aocc);
     exc = xcoperator.compute_xc_energy();
   }
 
@@ -706,16 +854,24 @@ Nemo::compute_energy_regularized(const vecfuncT &nemo, const vecfuncT &Jnemo,
 /// @param[out]	Knemo	exchange operator applied on the nemos
 /// @param[out]	Vnemo	nuclear potential applied on the nemos
 /// @param[out]	Unemo	regularized nuclear potential applied on the nemos
-void Nemo::compute_nemo_potentials(const vecfuncT &nemo, vecfuncT &Jnemo,
-                                   vecfuncT &Knemo, vecfuncT &xcnemo,
-                                   vecfuncT &pcmnemo, vecfuncT &Unemo) const {
+void Nemo::compute_nemo_potentials_impl(const vecfuncT &nemo, const vecfuncT &R2nemo, vecfuncT &Jnemo,
+                                        vecfuncT &Knemo, vecfuncT &xcnemo,
+                                        vecfuncT &pcmnemo, vecfuncT &Unemo,
+                                        std::vector<vecfuncT> &xcflux,
+                                        tensorT &fock_xc,
+                                        const bool allow_weak) const {
 
   {
     timer t(world, get_calc_param().print_level() > 2);
     real_function_3d vcoul;
     int ispin = 0;
-    auto taskq =
-        std::shared_ptr<MacroTaskQ>(new MacroTaskQ(MacroTaskQFactory(world)));
+    // The exchange fetches its own operand batches from their owners (owner-pinned
+    // tiles) and asks for the pointer policy when it builds its own queue; a shared
+    // queue carries the factory default instead, which copies every operand set into
+    // the cloud and replicates it to every rank per iteration. Use the exchange's
+    // policy here; the Coulomb batches get their inputs copied per task as before.
+    auto taskq = std::shared_ptr<MacroTaskQ>(new MacroTaskQ(
+        MacroTaskQFactory(world).set_policy(MacroTaskInfo::preset("small_memory_owner"))));
     taskq->set_printlevel(get_calc_param().print_level());
     // taskq->cloud.set_debug(true);
     if (world.rank() == 0 and get_calc_param().print_level() > 4)
@@ -735,13 +891,14 @@ void Nemo::compute_nemo_potentials(const vecfuncT &nemo, vecfuncT &Jnemo,
       //
       // Symmetric even though the operands are not: bra = R^2 * ket, and a common weight leaves
       // bra_i * vf_j symmetric in (i,j), which is all the triangle needs. The algorithm comes from
-      // the input instead of being fixed here, so `hfexalg multiworld` reaches nemo's SCF; the
-      // parameter defaults to the row algorithm this site hard-coded, so the default is unchanged.
-      Exchange<double, 3> K = Exchange<double, 3>(world, this, ispin)
+      // the input instead of being fixed here, so `hfexalg` reaches nemo's SCF.
+      // The bra is the caller's R^2 nemo, the same vector the Fock matrix is built with.
+      Exchange<double, 3> K = Exchange<double, 3>(world, this, R2nemo, ispin)
                                   .set_symmetric(true)
                                   .set_taskq(taskq)
                                   .set_printlevel(get_calc_param().print_level());
       K.set_algorithm(Exchange<double, 3>::string2algorithm(get_calc_param().hfexalg()));
+      K.set_apply_screen(get_calc_param().hfex_apply_screen());
       if (calc->xc.hf_exchange_coefficient() > 0.0)
         Knemo = K(nemo);
 
@@ -750,6 +907,10 @@ void Nemo::compute_nemo_potentials(const vecfuncT &nemo, vecfuncT &Jnemo,
       if (get_calc_param().print_level() > 9)
         taskq->print_taskq();
       taskq->run_all();
+      if (calc->xc.hf_exchange_coefficient() > 0.0 and get_calc_param().hfex_apply_screen() and
+          get_calc_param().print_level() >= 4 and
+          Exchange<double, 3>::string2algorithm(get_calc_param().hfexalg()) == Exchange<double, 3>::multiworld_efficient)
+        ApplyScreenStats::report(world);
 
       t.tag("compute Knemo");
       scale(world, Knemo, calc->xc.hf_exchange_coefficient());
@@ -759,6 +920,14 @@ void Nemo::compute_nemo_potentials(const vecfuncT &nemo, vecfuncT &Jnemo,
     // compute the exchange-correlation potential
     if (calc->xc.is_dft()) {
       XCOperator<double, 3> xcoperator(world, this, ispin);
+      // this is the only site that implements the weak-form split, and only the
+      // flux-returning form of compute_nemo_potentials asks for it
+      if (allow_weak) xcoperator.allow_weak_form();
+      // tau is an orbital functional, so it cannot be rebuilt from the density --
+      // it has to be handed over before the potential is evaluated. On this path
+      // the orbitals are the nemos F; set_tau does the psi = R F product rule.
+      if (xcoperator.has_tau_term())
+        xcoperator.set_tau(nemo, calc->aocc);
       // double exc = 0.0;
       // if (ispin == 0) exc = xcoperator.compute_xc_energy();
       real_function_3d xc_pot = xcoperator.make_xc_potential();
@@ -774,6 +943,28 @@ void Nemo::compute_nemo_potentials(const vecfuncT &nemo, vecfuncT &Jnemo,
       }
 
       xcnemo = truncate(xc_pot * nemo);
+
+      if (xcoperator.is_weak_form()) {
+        // xc_pot is de/drho only. The semilocal divergence and the meta-gga term
+        // are split into a multiplicative piece, which joins xcnemo, and a vector
+        // field, which the orbital update pushes through the Green's function --
+        // see XCOperator::weak_xc_terms and Nemo::solve.
+        vecfuncT mult;
+        xcoperator.weak_xc_terms(nemo, mult, xcflux);
+        xcnemo += mult;
+        // the Fock matrix can no longer be read off xcnemo: what is missing from
+        // it is precisely the term that has no multiplicative representation.
+        // XCOperator's matrix form wants the R^2-weighted bra, as Kinetic does in
+        // compute_fock_matrix -- R2nemo is not passed in here, so build it.
+        vecfuncT R2nemo = mul(world, R_square, nemo);
+        truncate(world, R2nemo);
+        fock_xc = xcoperator(R2nemo, nemo);
+      } else {
+        // the non-multiplicative meta-gga term. apply_tau_term returns it already
+        // divided by R, so it adds straight onto the other nemo-side potentials.
+        if (xcoperator.has_tau_term())
+          xcnemo += xcoperator.apply_tau_term(nemo);
+      }
       t.tag("compute XCnemo");
     }
 
@@ -843,48 +1034,6 @@ real_function_3d Nemo::make_ddensity(const real_function_3d &rhonemo,
   return R_square * (term1 + Drhonemo);
 }
 
-real_function_3d
-Nemo::make_laplacian_density(const real_function_3d &rhonemo) const {
-
-  // U1^2 operator
-  NuclearCorrelationFactor::U1_dot_U1_functor u1_dot_u1(ncf.get());
-  const real_function_3d U1dot =
-      real_factory_3d(world).functor(u1_dot_u1).truncate_on_project();
-
-  real_function_3d result = (2.0 * U1dot * rhonemo).truncate();
-
-  // U2 operator
-  const Nuclear<double, 3> U_op(world, this->ncf);
-  const Nuclear<double, 3> V_op(world, this->get_calc().get());
-
-  const real_function_3d Vrho = V_op(rhonemo); // eprec is important here!
-  const real_function_3d Urho = U_op(rhonemo);
-
-  real_function_3d term2 = 4.0 * (Urho - Vrho).truncate();
-  result -= term2;
-
-  // derivative contribution: R2 \Delta rhonemo
-  real_function_3d laplace_rhonemo = real_factory_3d(world).compressed();
-  real_function_3d rhonemo_refined = copy(rhonemo).refine();
-  for (int axis = 0; axis < 3; ++axis) {
-    real_derivative_3d D = free_space_derivative<double, 3>(world, axis);
-    real_function_3d drhonemo = D(rhonemo_refined).refine();
-    smoothen(drhonemo);
-    real_function_3d d2rhonemo = D(drhonemo);
-    laplace_rhonemo += d2rhonemo;
-  }
-  save(laplace_rhonemo, "laplace_rhonemo");
-
-  result += (laplace_rhonemo).truncate();
-  result = (R_square * result).truncate();
-  save(result, "d2rho");
-
-  // double check result: recompute the density from its laplacian
-  real_function_3d rho_rec = -1. / (4. * constants::pi) * (*poisson)(result);
-  save(rho_rec, "rho_reconstructed");
-
-  return result;
-}
 
 real_function_3d Nemo::kinetic_energy_potential(const vecfuncT &nemo) const {
 
@@ -1453,7 +1602,8 @@ vecfuncT Nemo::solve_cphf(const size_t iatom, const int iaxis,
   const Coulomb<double, 3> J(world, this);
   const Exchange<double, 3> K = Exchange<double, 3>(world, this, 0);
   const XCOperator<double, 3> xc(
-      world, xc_data, not get_calc_param().spin_restricted(), arho, arho);
+      world, xc_data, not get_calc_param().spin_restricted(), arho, arho,
+      get_calc_param().dft_deriv());
   const Nuclear<double, 3> V(world, this);
 
   Tensor<double> h_diff(3l);

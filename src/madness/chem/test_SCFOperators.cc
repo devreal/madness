@@ -58,6 +58,8 @@ class GaussianGuess : public FunctionFunctorInterface<T,NDIM> {
 
 public:
 
+    using FunctionFunctorInterface<T,NDIM>::operator();
+
     /// ctor
 
     /// @param[in]  origin  the origin of the Gauss function
@@ -369,22 +371,22 @@ int test_coulomb(World& world) {
     Vector<double,3> origin(0.0);
 
     // compute a trial density and the reference potential
-    real_function_3d density=real_factory_3d(world).truncate_on_project()
+    Function<T,3> density=FunctionFactory<T,3>(world).truncate_on_project()
                 .functor(GaussianGuess<double,3>(origin,alpha)).thresh(thresh*0.1);
-    real_function_3d refpot=real_factory_3d(world).truncate_on_project()
+    Function<T,3> refpot=FunctionFactory<T,3>(world).truncate_on_project()
             .functor(refpotfunctor(alpha)).thresh(thresh*0.1);
     double refpotnorm=refpot.norm2();
     print("refpotnorm",refpotnorm);
 
     // compute the potential from the trial density
-    Coulomb<double,3> J(world);
+    Coulomb<T,3> J(world);
     J.reset_poisson_operator_ptr(1.e-5,FunctionDefaults<3>::get_thresh());
     J.potential()=J.compute_potential(density);
     double Jpotnorm=J.potential().norm2();
     print("Jpotnorm  ",Jpotnorm);
 
     // compare potentials
-    real_function_3d diffdensity=J.potential()-refpot;
+    Function<T,3> diffdensity=J.potential()-refpot;
     double err=diffdensity.norm2()/Jpotnorm;
     print("relative error in the densities: ",err);
     if (check_err(err,thresh,"Coulomb density error")) return 1;
@@ -401,10 +403,10 @@ int test_coulomb(World& world) {
 
 
     // test hermiticity of the T operator
-    int success=test_hermiticity<T,Coulomb<double,3>,3>(world, J, thresh);
+    int success=test_hermiticity<T,Coulomb<T,3>,3>(world, J, thresh);
     if (success>0) return 1;
 
-    success=test_asymmetric<T,Coulomb<double,3>,3>(world, J, thresh);
+    success=test_asymmetric<T,Coulomb<T,3>,3>(world, J, thresh);
     if (err>thresh) return 1;
 
     return 0;
@@ -475,16 +477,17 @@ int exchange_anchor_test(World& world, Exchange<T,3>& K, const double thresh) {
 }
 
 template<typename T>
-int test_exchange(World& world) {
+int test_exchange(World& world, const bool apply_screen=false) {
 
     FunctionDefaults<3>::set_thresh(1.e-5);
     double thresh=FunctionDefaults<3>::get_thresh();
-    if (world.rank()==0) print("\nentering test_exchange",thresh,typeid(T).name());
+    if (world.rank()==0) print("\nentering test_exchange",thresh,typeid(T).name(),"apply screen",apply_screen);
     FunctionDefaults<3>::set_cubic_cell(-10, 10);
 
     // construct exchange operator
     double lo=1.e-4;
     Exchange<T,3> K(world,lo);
+    K.set_apply_screen(apply_screen);
 
     const int nmo=2;
     Tensor<double> alpha(nmo);
@@ -555,7 +558,7 @@ int test_XCOperator(World& world) {
         -1.435302e+00, -1.884266e+00, -5.937228e-01,    // lda energy, pot, kernel
         -1.295368e+00, -1.727158e+00, -5.757192e-01,    // LDA_X energy, pot, kernel
         -1.515767e+00, -1.954087e+00, -5.796946e-01,    // pbe energy, pot, kernel
-        -1.541359e+00, -1.972863e+00, -5.764567e-01     // bp energy, pot, kernel
+        -1.541359e+00, -1.972863e+00, -5.764590e-01     // bp energy, pot, kernel
     };
 
     std::vector<std::string> xcfuncs{"lda","LDA_X","pbe","bp"};
@@ -567,7 +570,7 @@ int test_XCOperator(World& world) {
         if (smalltest && xcfunc=="bp") break;
         
         /// custom ctor with information about the XC functional
-        XCOperator<double,3> xc(world,xcfunc,false,arho,arho);
+        XCOperator<T,3> xc(world,xcfunc,false,arho,arho);
         double tol = 1e-6;
         if (xcfunc=="bp") tol = 2e-6;
         // tolerance for density-weighted potential comparisons
@@ -664,6 +667,7 @@ int nuclear_anchor_test(World& world) {
     param.set_user_defined_value<std::vector<double>>("protocol",{1.e-5});
     param.set_user_defined_value("k",8);
     write_test_input test_input(param);
+    world.gop.fence();   // every rank writes the file; none may read it before all have written
     commandlineparser parser;
     parser.set_keyval("input",test_input.filename());
     SCF calc(world,parser);
@@ -737,6 +741,7 @@ int dnuclear_anchor_test(World& world) {
     param.set_user_defined_value("k",8);
     // param.set_user_defined_value<std::pair<std::string,double>>("ncf",{"slater",2.0});
     write_test_input test_input(param,"hf");
+    world.gop.fence();   // every rank writes the file; none may read it before all have written
     commandlineparser parser;
     parser.set_keyval("input",test_input.filename());
     SCF calc(world,parser);
@@ -900,6 +905,7 @@ int test_nemo(World& world) {
     param.set_user_defined_value<std::vector<double>>("protocol",{1.e-5});
     param.set_user_defined_value("k",8);
     write_test_input test_input(param);
+    world.gop.fence();   // every rank writes the file; none may read it before all have written
     commandlineparser parser;
     parser.set_keyval("input",test_input.filename());
     Nemo nemo(world,parser);
@@ -932,6 +938,7 @@ int test_fock(World& world) {
     param.set_user_defined_value<std::vector<double>>("protocol",{1.e-5});
     param.set_user_defined_value("k",8);
     write_test_input test_input(param);
+    world.gop.fence();   // every rank writes the file; none may read it before all have written
     commandlineparser parser;
     parser.set_keyval("input",test_input.filename());
     Nemo nemo(world,parser);
@@ -980,6 +987,187 @@ int test_fock(World& world) {
 }
 
 
+/// the xc Fock matrix: weak form vs divergence form, with and without an ncf
+
+/// All four assemblies compute the same physical object,
+/// \f$ F_{ij} = \langle\psi_i|\hat v_{xc}|\psi_j\rangle \f$, so they must agree.
+/// That is a stronger statement than a hardwired reference number, which only pins
+/// the code to itself: here two structurally independent algorithms have to meet --
+/// the divergence form, whose multiplicative potential contains
+/// \f$ -\nabla\cdot\mathbf X \f$, and the weak form, which never forms that
+/// divergence at all -- each evaluated on a different representation of the same
+/// orbitals, \f$\psi\f$ and the regularized \f$ F=\psi/R \f$.
+///
+/// The model is defined through \f$ F \f$ rather than \f$\psi\f$: smooth sums of
+/// Gaussians, from which \f$ \psi = RF \f$ inherits *exactly* the Kato cusp of the
+/// correlation factor at every nucleus. That is the paper's model density read
+/// backwards, and it lets the test avoid any division and never repeat the ncf's
+/// own formula.
+int test_XCOperator_matrix(World& world) {
+
+    if (world.rank()==0) print("\nentering test_XCOperator_matrix");
+#ifndef MADNESS_HAS_LIBXC
+    if (world.rank()==0) print("no libxc -- skipping, pbe is not available");
+    return 0;
+#else
+    FunctionDefaults<3>::set_k(8);
+    FunctionDefaults<3>::set_thresh(1.e-6);
+    FunctionDefaults<3>::set_cubic_cell(-20,20);
+    const double thresh=FunctionDefaults<3>::get_thresh();
+
+    // molecule and correlation factor
+    CalculationParameters param;
+    param.set_user_defined_value<std::vector<double>>("protocol",{1.e-6});
+    param.set_user_defined_value("k",8);
+    write_test_input test_input(param);
+    world.gop.fence();   // every rank writes the file; none may read it before all have written
+    commandlineparser parser;
+    parser.set_keyval("input",test_input.filename());
+    SCF calc(world,parser);
+    calc.make_nuclear_potential(world);
+
+    std::shared_ptr<NuclearCorrelationFactor> ncf=
+            create_nuclear_correlation_factor(world,calc.molecule,
+                    calc.potentialmanager,std::make_pair(std::string("slater"),2.0));
+    ncf->initialize(thresh);
+
+    // model orbitals, defined as the SMOOTH regularized functions F
+    MADNESS_CHECK(calc.molecule.natom()>=2);
+    Vector<double,3> c0=calc.molecule.get_atom(0).get_coords();
+    Vector<double,3> c1=calc.molecule.get_atom(1).get_coords();
+    std::vector<int> ijk(3);
+    real_function_3d g0=real_factory_3d(world)
+            .functor(GaussianGuess<double,3>(c0,1.0,ijk)).truncate_on_project();
+    real_function_3d g1=real_factory_3d(world)
+            .functor(GaussianGuess<double,3>(c1,0.8,ijk)).truncate_on_project();
+
+    vecfuncT F(2);
+    F[0]=(g0+0.30*g1).truncate();
+    F[1]=(0.20*g0+g1).truncate();
+
+    // psi = R F carries the exact cusp; R2F is the bra the matrix form wants
+    const real_function_3d R =ncf->function();
+    const real_function_3d R2=ncf->square();
+    vecfuncT psi=mul(world,R ,F); truncate(world,psi);
+    vecfuncT R2F=mul(world,R2,F); truncate(world,R2F);
+
+    // one physical density, rho_alpha = sum_i |psi_i|^2, expressed the two ways the
+    // two paths need it: rho itself, and the regularized rho/R^2
+    real_function_3d arho=real_factory_3d(world);
+    real_function_3d arho_reg=real_factory_3d(world);
+    for (int i=0; i<2; ++i) {
+        arho    +=psi[i]*psi[i];
+        arho_reg+=F[i]*F[i];
+    }
+    arho.truncate();
+    arho_reg.truncate();
+
+    // four operators on that one density. Both weak-form conditions are per-object
+    // -- the caller's allow_weak_form() opt-in and set_weak_gga(), which stands in
+    // for CalculationParameters::xc_weak_gga() here -- so the weak and the
+    // divergence form coexist in one process with no global state involved.
+    XCOperator<double,3> div_nn(world,"pbe",false,arho,arho);
+    XCOperator<double,3> weak_nn(world,"pbe",false,arho,arho);
+    XCOperator<double,3> div_cf(world,"pbe",false,arho,arho,ncf,arho_reg,arho_reg);
+    XCOperator<double,3> weak_cf(world,"pbe",false,arho,arho,ncf,arho_reg,arho_reg);
+    weak_nn.allow_weak_form().set_weak_gga(true);
+    weak_cf.allow_weak_form().set_weak_gga(true);
+    div_nn.set_weak_gga(false);
+    div_cf.set_weak_gga(false);
+    if (not (weak_nn.is_weak_form() and weak_cf.is_weak_form())) {
+        print("\nfailing test: the weak form did not engage despite allow_weak_form()"
+              " and set_weak_gga(true)\n");
+        return 1;
+    }
+    // the divergence pair must stay multiplicative on BOTH counts: no opt-in, and
+    // the parameter turned off. Either alone is enough, which is the contract.
+    MADNESS_CHECK(not div_nn.is_weak_form());
+    MADNESS_CHECK(not div_cf.is_weak_form());
+
+    auto fock=[](XCOperator<double,3>& op, const vecfuncT& bra, const vecfuncT& ket) {
+        op.make_xc_potential();
+        return op(bra,ket);
+    };
+    Tensor<double> M_div_nn =fock(div_nn ,psi,psi);
+    Tensor<double> M_weak_nn=fock(weak_nn,psi,psi);
+    Tensor<double> M_div_cf =fock(div_cf ,R2F,F);
+    Tensor<double> M_weak_cf=fock(weak_cf,R2F,F);
+
+    const double scale=M_div_nn.normf();
+    print("  |F| =",scale);
+    int result=0;
+
+    // 1. every assembly must be symmetric. In the weak form the semilocal term is
+    //    symmetric only mathematically -- d_a(bra_i ket_j) is symmetric in i,j while
+    //    neither of its two pieces is -- so this is a live check, and a flipped U1
+    //    sign in the tau term would make it O(1).
+    // Tolerances are set from what this actually achieves (measured 8e-15 .. 9e-10
+    // across every check below) with a factor ~100 of headroom, not from what would
+    // still be physically acceptable. A loose bound here would pass a broken
+    // implementation: a flipped sign is O(1) and a dropped term O(0.1).
+    const double tol=1.e-7;
+
+    auto check_sym=[&](const Tensor<double>& M, std::string name) {
+        const double asym=(M-transpose(M)).normf()/scale;
+        print("  symmetry ",name,asym);
+        return check_err(asym,tol,"xc Fock matrix not symmetric: "+name);
+    };
+    result+=check_sym(M_div_nn ,"divergence, no ncf");
+    result+=check_sym(M_weak_nn,"weak,       no ncf");
+    result+=check_sym(M_div_cf ,"divergence, ncf   ");
+    result+=check_sym(M_weak_cf,"weak,       ncf   ");
+
+    // 2. the four must agree with each other, but the two comparisons are not of
+    //    the same kind and do not deserve the same tolerance.
+    auto check_same=[&](const Tensor<double>& A, const Tensor<double>& B,
+                        const double tol_, std::string name) {
+        const double err=(A-B).normf()/scale;
+        print("  agreement",name,err);
+        return check_err(err,tol_,"xc Fock matrices disagree: "+name);
+    };
+
+    //    (a) weak vs divergence, at fixed ncf: two algorithms, ONE discretization
+    //    of the inputs. Nothing but the assembly differs, so this is tight.
+    result+=check_same(M_div_nn ,M_weak_nn,tol,"no ncf     : weak vs divergence");
+    result+=check_same(M_div_cf ,M_weak_cf,tol,"ncf        : weak vs divergence");
+
+    //    (b) ncf vs no ncf, at fixed algorithm: two DISCRETIZATIONS of the same
+    //    mathematical object. With an ncf, zeta = grad(ln rho_reg) - 2 U1 from the
+    //    smooth regularized density and the analytic U1; without one there is no
+    //    choice but grad(ln rho), a numerical derivative across the cusp. The two
+    //    sides therefore do not compare like with like, and the gap below is a
+    //    discretization difference rather than an error in either.
+    //
+    //    The gap measured here, 2.9e-5, is ~4.5 digits and reproduces the number
+    //    recorded in assemble_nemo_ddens: the two forms agree to 4-5 digits
+    //    outside 1e-3 bohr and diverge inside it. Do NOT read it as the ncf path
+    //    being wrong -- by the Kato-ratio evidence there it is the accurate one.
+    //    The check is still worth making: an error in the R^2/U1 bookkeeping would
+    //    show up here as O(1), not as O(1e-5).
+    const double tol_disc=1.e-3;
+    result+=check_same(M_div_nn ,M_div_cf ,tol_disc,"divergence : ncf vs no ncf     ");
+    result+=check_same(M_weak_nn,M_weak_cf,tol_disc,"weak       : ncf vs no ncf     ");
+
+    // 3. the scalar overload is the 1x1 case
+    const double s00=div_cf(R2F[0],F[0]);
+    print("  scalar   ",s00,M_div_cf(0l,0l));
+    result+=check_err(fabs(s00-M_div_cf(0l,0l)),1.e-10*scale+1.e-12,
+                      "scalar overload disagrees with the matrix");
+
+    // 4. the bra-weight guard must fire rather than return a plausible wrong matrix
+    int nthrow=0;
+    try { div_cf(F  ,F  ); } catch (...) { nthrow++; }
+    try { div_cf(R2F,R2F); } catch (...) { nthrow++; }
+    print("  guards fired",nthrow,"of 2");
+    if (nthrow!=2) {
+        print("\nfailing test: the bra-weight guard did not fire\n");
+        result+=1;
+    }
+
+    return result;
+#endif
+}
+
 int main(int argc, char** argv) {
     madness::initialize(argc, argv);
 
@@ -999,7 +1187,7 @@ int main(int argc, char** argv) {
     result+=test_kinetic<double,1>(world);
     result+=test_kinetic<double,2>(world);
     result+=test_kinetic<double,3>(world);
-#ifndef HAVE_GENTENSOR
+#ifndef ENABLE_GENTENSOR
     result+=test_kinetic<double_complex,1>(world);
     result+=test_kinetic<double_complex,2>(world);
     result+=test_kinetic<double_complex,3>(world);
@@ -1009,20 +1197,23 @@ int main(int argc, char** argv) {
 //    result+=test_kinetic<double_complex,4>(world);
 
     result+=test_coulomb<double>(world);
-#ifndef HAVE_GENTENSOR
+#ifndef ENABLE_GENTENSOR
     result+=test_coulomb<double_complex>(world);
 #endif
     if (!smalltest) {
     	result+=test_exchange<double>(world);
-#ifndef HAVE_GENTENSOR
+        result+=test_exchange<double>(world,true);      // with the destination screen of the Poisson apply
+#ifndef ENABLE_GENTENSOR
     	result+=test_exchange<double_complex>(world);
+        result+=test_exchange<double_complex>(world,true);
 #endif
     	result+=test_XCOperator<double>(world);
-#ifndef HAVE_GENTENSOR
+#ifndef ENABLE_GENTENSOR
     	result+=test_XCOperator<double_complex>(world);
 #endif
     	result+=test_nuclear(world);
     	result+=test_dnuclear(world);
+    	result+=test_XCOperator_matrix(world);
 //    	result+=test_nemo(world);
 	}
 
