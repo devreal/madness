@@ -30,32 +30,36 @@
 */
 
 /// \file device/exchange.cc
-/// \brief The Hartree-Fock exchange K psi_i = sum_j psi_j G(psi_j psi_i) on MRA-TTG.
+/// \brief The Hartree-Fock exchange K psi_i = sum_j psi_j G(psi_j psi_i) on MRA-TTG, and in general
+/// K f_i = sum_k ket_k G(bra_k f_i) with separate bra, ket and argument (e.g., nemo: bra = R^2 nemo).
 ///
 /// As the symmetric host Exchange (exchangeoperator.h), every pair i <= j is formed once:
 /// P_ij = psi_i psi_j (truncated), V_ij = G P_ij (truncated), and V_ij contributes psi_j V_ij to
-/// K psi_i and, for i != j, psi_i V_ij to K psi_j. MRA-TTG multiplies two sets elementwise, so
-/// the factors are laid out by pair with transforms whose matrices select functions (0/1):
+/// K psi_i and, for i != j, psi_i V_ij to K psi_j. With a bra of its own (bra_i psi_j = bra_j psi_i)
+/// P_ij = bra_i psi_j, the rest the same. Without the symmetry (the host's general path), every pair
+/// (k, i) of a ket and an argument is formed: P_ki = bra_k f_i, and V_ki contributes ket_k V_ki to K f_i.
+/// MRA-TTG multiplies two sets elementwise, so the factors are laid out by pair with transforms
+/// whose matrices select functions (0/1):
 ///
-///   A = psi_{i(p)}, B = psi_{j(p)}              (transform, N -> T pairs)
+///   A = bra_{k(p)}, B = f_{i(p)}                (transform, N -> T pairs)
 ///   V = G (A B)                                 (multiply, truncate; one operator for all pairs)
-///   C = psi_{src(d)}, W = V_{p(d)}              (transform to the D directed products)
-///   K_i += sum_{d: target(d) = i} C_d W_d       (multiply, transform D -> N)
+///   C = ket_{src(d)}, W = V_{p(d)}              (transform to the D directed products)
+///   K_i += sum_{d: target(d) = i} C_d W_d       (multiply, transform D -> M)
 ///
 /// The pairs are processed in tiles of one graph each, which bounds the device memory of the
 /// products; K accumulates on the device across the tiles. The products are screened as the host's
 /// mul_sparse (mul_tol). With apply_screen, so is the convolution, as the host Exchange's
-/// hfex_apply_screen: V_ij is computed in a box only to the accuracy that psi_i and psi_j, which
-/// it is multiplied with, leave there (their sup bounds, device_sup_bounds).
+/// hfex_apply_screen: V is computed in a box only to the accuracy that the kets it is multiplied
+/// with leave there (their sup bounds, device_sup_bounds).
 ///
-/// With the orbitals in several groups, the pairs are formed in blocks of two groups a <= b
-/// (the pairs i of a, j of b), each computed by the process group of one of them, to which the
-/// other one's orbitals are sent: the steps above run per block, the transforms within each
-/// block. A block's contributions to K psi_i of group a and to K psi_j of group b are sent to
-/// their groups and summed there. The blocks are scheduled in rounds (a round-robin
-/// tournament of the groups) in which every group is in one block. A tile is a number of
-/// rounds or, if a round has more pairs than a tile, a part of one: a chunk of the pairs of
-/// each of its blocks.
+/// With the functions in several groups, the pairs are formed in blocks of two groups (a <= b of
+/// the orbitals with the symmetry; a of the kets and b of the arguments without), each computed by
+/// the process group of one of them, to which the other one's functions are sent: the steps above
+/// run per block, the transforms within each block. A block's contributions to K of its groups are
+/// sent to them and summed there. The blocks are scheduled in rounds in which every group of K
+/// receives a contribution (with the symmetry, a round-robin tournament of the groups in which every
+/// group is in one block). A tile is a number of rounds or, if a round has more pairs than a tile,
+/// a part of one: a chunk of the pairs of each of its blocks.
 
 #include <algorithm>
 #include <cstdlib>
@@ -162,20 +166,35 @@ static double items_that_fit(World& world, double local_bytes_per_item, double l
     return any_no_pool > 0 ? -1.0 : fit;
 }
 
-std::size_t device_exchange_tile(World& world, DeviceFunctions& psi, double min_nodes_per_orbital) {
-    const double N = double(psi.size());
-    const double npairs = N * (N + 1) / 2;
-    // the size of the orbitals on this process
-    double local_nodes = local_orbital_nodes(psi);
+/// the tile of an exchange of npairs pairs (device_exchange_tile), sized for the larger of the
+/// functions of ket and arg (null: arg is ket)
+static std::size_t exchange_tile(World& world, DeviceFunctions& ket, DeviceFunctions* arg, double npairs,
+                                 double min_nodes_per_orbital) {
+    // the size of a function on this process and on all of them: the larger of the two sets'
+    // averages (a pair holds trees of both)
+    const auto per_function = [&](DeviceFunctions& f, double& local, double& global) {
+        const double n = double(f.size());
+        local = n > 0 ? local_orbital_nodes(f) / n : 0.0;
+        global = local;
+        world.gop.sum(global);
+    };
+    double local_nodes = 0, nodes = 0;   // per function
+    per_function(ket, local_nodes, nodes);
+    if (arg != nullptr) {
+        double la = 0, ga = 0;
+        per_function(*arg, la, ga);
+        if (ga > nodes) {
+            local_nodes = la;
+            nodes = ga;
+        }
+    }
     const double local_pool = double(local_device_pool_bytes());
-    double nodes = local_nodes;
-    world.gop.sum(nodes);
     if (nodes == 0 || npairs == 0) return 0;
     // orbitals not yet refined for this threshold: size the pairs for the orbitals they will
     // become, keeping each process's share of the nodes
-    const bool floored = min_nodes_per_orbital * N > nodes;
+    const bool floored = min_nodes_per_orbital > nodes;
     if (floored) {
-        const double scale = min_nodes_per_orbital * N / nodes;
+        const double scale = min_nodes_per_orbital / nodes;
         local_nodes *= scale;
         nodes *= scale;
     }
@@ -187,7 +206,7 @@ std::size_t device_exchange_tile(World& world, DeviceFunctions& psi, double min_
     // of the nodes of every pair.
     const double k = FunctionDefaults<3>::get_k();
     const double node_bytes = 8.0 * 8 * k * k * k;   // (2k)^3 doubles
-    const double local_bytes_per_pair = exchange_pair_trees * (local_nodes / N) * node_bytes;
+    const double local_bytes_per_pair = exchange_pair_trees * local_nodes * node_bytes;
     // part of the pool stays with what the graph does not hold per pair: the resident orbitals,
     // K, the operator tables and the buffers PaRSEC keeps for reuse
     const double share = exchange_pool_share(world);
@@ -205,12 +224,17 @@ std::size_t device_exchange_tile(World& world, DeviceFunctions& psi, double min_
     const std::size_t tile = fit >= npairs ? 0 : std::size_t(std::ceil(npairs / ntiles));
     if (world.rank() == 0)
         print("device exchange:", std::size_t(npairs), "pairs in", std::size_t(ntiles), "tile(s) (",
-              std::size_t(nodes / N), floored ? "nodes per orbital (expected; fewer now), up to" : "nodes per orbital, up to", std::lround(100.0 * max_nodes / nodes),
-              "% of them on one process, about", std::lround(exchange_pair_trees * (nodes / N) * node_bytes / 1e6),
+              std::size_t(nodes), floored ? "nodes per orbital (expected; fewer now), up to" : "nodes per orbital, up to", std::lround(100.0 * max_nodes / nodes),
+              "% of them on one process, about", std::lround(exchange_pair_trees * nodes * node_bytes / 1e6),
               "MB per pair; ", std::lround(100 * share), "% of the smallest device pool,",
               std::lround(min_pool / 1e9), capped ? "GB; at most" : "GB )",
               capped ? std::to_string(std::lround(max_pairs)) + " pairs per tile )" : std::string());
     return tile;
+}
+
+std::size_t device_exchange_tile(World& world, DeviceFunctions& psi, double min_nodes_per_orbital) {
+    const double N = double(psi.size());
+    return exchange_tile(world, psi, nullptr, N * (N + 1) / 2, min_nodes_per_orbital);
 }
 
 /// the device memory an orbital holds in a BSH residual graph, in trees of the average size of
@@ -305,22 +329,31 @@ std::size_t device_vpsi_tile(World& world, DeviceFunctions& psi, double min_node
 
 namespace {
 
-/// The destination screen of the exchange potentials V_p = G(psi_i psi_j) of a convolution whose
-/// function `offset + k` is the pair pairs[offset + k] = (i, j): V_p is multiplied by psi_j (into
-/// K psi_i) and by psi_i (into K psi_j), so its factor in a box is the larger of their sup bounds
-/// there, capped at one (the host Exchange's screen with the symmetry used, exchangeoperator.cc).
-/// Empty without bounds.
+/// the sets of an exchange K arg_i = sum_k ket_k G(bra_k arg_i) (device_exchange); with symmetric,
+/// arg is ket and bra_k ket_i = bra_i ket_k
+struct ExchangeSets {
+    DeviceFunctions* bra;
+    DeviceFunctions* ket;
+    DeviceFunctions* arg;
+    bool symmetric;
+};
+
+/// The destination screen of the exchange potentials V_p = G(bra_k arg_i) of a convolution whose
+/// function `offset + k` is the pair pairs[offset + k] = (k, i): V_p is multiplied by ket_k (into
+/// K arg_i), and with the symmetry used also by ket_i (into K arg_k), so its factor in a box is the
+/// sup bound of ket_k there, or the larger of those of ket_k and ket_i, capped at one (the host
+/// Exchange's screen, exchangeoperator.cc). Empty without bounds.
 DeviceConvolutionScreen exchange_pair_screen(std::shared_ptr<const DeviceSupBounds> sup,
-                                             std::vector<std::pair<long, long>> pairs) {
+                                             std::vector<std::pair<long, long>> pairs, bool symmetric) {
     if (!sup) return {};
-    return [sup = std::move(sup), pairs = std::move(pairs)](const Key<3>& key, std::size_t offset, std::size_t n,
-                                                           double* factors) {
-        thread_local std::vector<double> S;   // the bound of every orbital in the box
+    return [sup = std::move(sup), pairs = std::move(pairs), symmetric](const Key<3>& key, std::size_t offset,
+                                                                      std::size_t n, double* factors) {
+        thread_local std::vector<double> S;   // the bound of every ket in the box
         S.resize(sup->size());
         sup->bounds(key, S.data());
         for (std::size_t k = 0; k < n; ++k) {
-            const auto [i, j] = pairs.at(offset + k);
-            factors[k] = std::min(1.0, std::max(S[i], S[j]));
+            const auto [a, b] = pairs.at(offset + k);
+            factors[k] = std::min(1.0, symmetric ? std::max(S[a], S[b]) : S[a]);
         }
         return true;
     };
@@ -353,32 +386,59 @@ std::vector<std::vector<std::pair<int, int>>> exchange_rounds(int nb) {
     return rounds;
 }
 
-/// pairs (i, j) of the orbitals (global indices) of the block of groups a <= b
+/// the blocks (a, b) of the pairs of na groups of kets and nb groups of arguments, without the
+/// symmetry: round r has the blocks ((b + r) % na, b) of every argument group b, so that each
+/// round contributes to every group of K (a ket group is in several blocks of a round when nb > na)
+std::vector<std::vector<std::pair<int, int>>> exchange_rounds(int na, int nb) {
+    std::vector<std::vector<std::pair<int, int>>> rounds(na);
+    for (int r = 0; r < na; ++r)
+        for (int b = 0; b < nb; ++b) rounds[r].emplace_back((b + r) % na, b);
+    return rounds;
+}
+
+/// pairs (k, i) of the kets (global indices) of group a and the arguments of group b (with the
+/// symmetry: of the orbitals of the block of groups a <= b, k <= i)
 struct PairChunk { int a, b; std::vector<std::pair<long, long>> pairs; };
 
-/// one tile of the exchange with the orbitals in several groups: the pairs of `chunks`, their
-/// contributions added to K (empty: K is their sum, and every group must be in a chunk)
-void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCache& cache,
+/// one tile of the exchange with the functions in several groups: the pairs of `chunks`, their
+/// contributions added to K (empty: K is their sum, and every argument group must be in a chunk)
+void exchange_tile_grouped(World& world, const ExchangeSets& x, DeviceOperatorCache& cache,
                            const std::vector<PairChunk>& chunks, DeviceFunctions& K,
                            std::shared_ptr<const DeviceSupBounds> sup) {
     const double thresh = FunctionDefaults<3>::get_thresh();
     // the screening of the products, as the host Exchange's mul_sparse(..., mul_tol)
     const double mul_tol = thresh * 0.1;
-    const DeviceLayout L = layout_of(psi);
-    const auto off = [&](int b) { return long(L->offset(mra::FunctionGroup(b))); };
-    const auto size = [&](int b) { return long(L->group_size(mra::FunctionGroup(b))); };
+    // the kets' groups (those of the bra) and the arguments' (with the symmetry, the same)
+    const DeviceLayout LO = layout_of(*x.ket), LR = layout_of(*x.arg);
+    const auto off_o = [&](int b) { return long(LO->offset(mra::FunctionGroup(b))); };
+    const auto size_o = [&](int b) { return long(LO->group_size(mra::FunctionGroup(b))); };
+    const auto off_r = [&](int b) { return long(LR->offset(mra::FunctionGroup(b))); };
+    const auto size_r = [&](int b) { return long(LR->group_size(mra::FunctionGroup(b))); };
 
-    // the blocks: the pairs (i, j) of a and b, computed by the group of `home`, which
-    // alternates between a and b (as for matrix_inner)
-    struct Block { int a, b, home; std::vector<std::pair<long, long>> pairs; };
+    // the blocks: the pairs (k, i) of a and b, computed by the group `home` (of the kets with
+    // on_arg false, of the arguments otherwise), which alternates between a and b (as for
+    // matrix_inner)
+    struct Home { bool on_arg; int group; };
+    struct Block { int a, b; Home home; std::vector<std::pair<long, long>> pairs; };
     std::vector<Block> blocks;
-    for (const PairChunk& c : chunks) blocks.push_back({c.a, c.b, ((c.a + c.b) % 2 == 1) ? c.b : c.a, c.pairs});
-    // the directed products of each block by the group of their targets: (target, source, pair
-    // in the block). A block of one group has one set of them, a block of two one per group.
+    for (const PairChunk& c : chunks) {
+        const bool at_b = (c.a + c.b) % 2 == 1;
+        // with the symmetry both groups are the kets'
+        blocks.push_back({c.a, c.b, {at_b && !x.symmetric, at_b ? c.b : c.a}, c.pairs});
+    }
+    // the directed products of each block by the argument group of their targets: (target,
+    // source, pair in the block), the source a ket. Without the symmetry, a pair (k, i) gives
+    // ket_k V to arg_i; with it, a block of one group has one set of them, a block of two one per group.
     struct Directed { int block, t, s; std::vector<std::array<long, 3>> d; };
     std::vector<Directed> dirs;
     for (int q = 0; q < int(blocks.size()); ++q) {
         const Block& B = blocks[q];
+        if (!x.symmetric) {
+            Directed d{q, B.b, B.a, {}};
+            for (long p = 0; p < long(B.pairs.size()); ++p) d.d.push_back({B.pairs[p].second, B.pairs[p].first, p});
+            dirs.push_back(std::move(d));
+            continue;
+        }
         Directed da{q, B.a, B.b, {}}, db{q, B.b, B.a, {}};
         for (long p = 0; p < long(B.pairs.size()); ++p) {
             const auto [i, j] = B.pairs[p];
@@ -390,23 +450,29 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
     }
 
     // the layouts of the sets per block and per directed set, where their block's home group is
-    const auto layout = [&](const std::vector<mra::size_type>& sizes, const std::vector<int>& homes) {
+    const auto layout = [&](const std::vector<mra::size_type>& sizes, const std::vector<Home>& homes) {
+        std::vector<std::pair<int, int>> ranges, slots;
+        for (const Home& h : homes) {
+            const auto& P = (h.on_arg ? LR : LO)->procs();
+            ranges.push_back(P.group_pes(mra::FunctionGroup(h.group)));
+            slots.push_back(P.group_slot(mra::FunctionGroup(h.group)));
+        }
         return std::make_shared<const mra::FunctionGroupLayout>(
-            sizes, L->procs().placed_as(std::vector<mra::FunctionGroup>(homes.begin(), homes.end())));
+            sizes, mra::FunctionGroupProcs(std::move(ranges), LO->procs().num_pes(), std::move(slots)));
     };
     std::vector<mra::size_type> s_a, s_b, s_p, s_s, s_v, s_d, s_t;
-    std::vector<int> h_q, h_r;
+    std::vector<Home> h_q, h_r;
     for (const Block& B : blocks) {
-        s_a.push_back(size(B.a));
-        s_b.push_back(size(B.b));
+        s_a.push_back(size_o(B.a));
+        s_b.push_back(size_r(B.b));
         s_p.push_back(B.pairs.size());
         h_q.push_back(B.home);
     }
     for (const Directed& D : dirs) {
-        s_s.push_back(size(D.s));
+        s_s.push_back(size_o(D.s));
         s_v.push_back(blocks[D.block].pairs.size());
         s_d.push_back(D.d.size());
-        s_t.push_back(size(D.t));
+        s_t.push_back(size_r(D.t));
         h_r.push_back(blocks[D.block].home);
     }
     const DeviceLayout LA = layout(s_a, h_q), LB = layout(s_b, h_q), LP = layout(s_p, h_q);
@@ -416,27 +482,27 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
     std::vector<Tensor<double>> Ua, Ub, Uc, Uw, Us;
     for (const Block& B : blocks) {
         const long T = long(B.pairs.size());
-        Ua.emplace_back(size(B.a), T);
-        Ub.emplace_back(size(B.b), T);
+        Ua.emplace_back(size_o(B.a), T);
+        Ub.emplace_back(size_r(B.b), T);
         for (long p = 0; p < T; ++p) {
-            Ua.back()(B.pairs[p].first - off(B.a), p) = 1.0;
-            Ub.back()(B.pairs[p].second - off(B.b), p) = 1.0;
+            Ua.back()(B.pairs[p].first - off_o(B.a), p) = 1.0;
+            Ub.back()(B.pairs[p].second - off_r(B.b), p) = 1.0;
         }
     }
     for (const Directed& D : dirs) {
         const long nd = long(D.d.size());
-        Uc.emplace_back(size(D.s), nd);
+        Uc.emplace_back(size_o(D.s), nd);
         Uw.emplace_back(long(blocks[D.block].pairs.size()), nd);
-        Us.emplace_back(nd, size(D.t));
+        Us.emplace_back(nd, size_r(D.t));
         for (long d = 0; d < nd; ++d) {
             const auto [target, source, p] = D.d[d];
-            Uc.back()(source - off(D.s), d) = 1.0;
+            Uc.back()(source - off_o(D.s), d) = 1.0;
             Uw.back()(p, d) = 1.0;
-            Us.back()(d, target - off(D.t)) = 1.0;
+            Us.back()(d, target - off_r(D.t)) = 1.0;
         }
     }
     // where the nodes of a group go: the blocks and directed sets that use it
-    std::vector<std::vector<int>> to_a(L->num_groups()), to_b(L->num_groups()), to_s(L->num_groups()),
+    std::vector<std::vector<int>> to_a(LO->num_groups()), to_b(LR->num_groups()), to_s(LO->num_groups()),
         v_to(blocks.size());
     for (int q = 0; q < int(blocks.size()); ++q) {
         to_a[blocks[q].a].push_back(q);
@@ -451,21 +517,25 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
     };
 
     DeviceGraph g(world, "exchange");
-    auto f = g.feed(psi, true);
+    // each set fed once, also when it has several roles
+    auto f_bra = g.feed(*x.bra, true);
+    auto f_ket = (x.ket == x.bra) ? f_bra : g.feed(*x.ket, true);
+    auto f_arg = (x.arg == x.ket) ? f_ket : (x.arg == x.bra) ? f_bra : g.feed(*x.arg, true);
     // [ttg: regroup x2 + transform x2 + multiply + compress/truncate], per block
-    auto A = g.transform(g.regroup(f, LA, targets(to_a), "x-to-A"), Ua, LP, 0.0, "x-A");
-    auto Bf = g.transform(g.regroup(f, LB, targets(to_b), "x-to-B"), Ub, LP, 0.0, "x-B");
+    auto A = g.transform(g.regroup(f_bra, LA, targets(to_a), "x-to-A"), Ua, LP, 0.0, "x-A");
+    auto Bf = g.transform(g.regroup(f_arg, LB, targets(to_b), "x-to-B"), Ub, LP, 0.0, "x-B");
     auto pair = g.multiply(A, Bf, thresh, "x-pair", mul_tol);
     // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution; the pairs
     // of the convolution's set are those of the blocks, in order (the groups of LP)
     std::vector<std::pair<long, long>> set_pairs;
     for (const Block& B : blocks) set_pairs.insert(set_pairs.end(), B.pairs.begin(), B.pairs.end());
-    auto v = g.convolution(cache.exchange_op, pair, thresh, &cache, exchange_pair_screen(sup, std::move(set_pairs)));
+    auto v = g.convolution(cache.exchange_op, pair, thresh, &cache,
+                           exchange_pair_screen(sup, std::move(set_pairs), x.symmetric));
     // [ttg: regroup x2 + transform x2 + multiply + compress + transform], per directed set
-    auto C = g.transform(g.regroup(f, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
+    auto C = g.transform(g.regroup(f_ket, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
     auto W = g.transform(g.regroup(v, LV, targets(v_to), "x-to-W"), Uw, LD, 0.0, "x-W");
     auto kp = g.transform(g.multiply(C, W, 0.0, "x-dir", mul_tol), Us, LT, 0.0, "x-sum");
-    // the contributions to their groups, summed there (and to K so far)
+    // the contributions to their argument groups, summed there (and to K so far)
     std::vector<std::pair<DeviceGraph::Functions, std::function<int(int)>>> parts;
     parts.emplace_back(kp, [targets = std::vector<int>([&] {
         std::vector<int> t;
@@ -473,100 +543,129 @@ void exchange_tile_grouped(World& world, DeviceFunctions& psi, DeviceOperatorCac
         return t;
     }())](int r) { return targets[r]; });
     if (K.size() != 0) parts.emplace_back(g.feed(K, false), [](int c) { return c; });
-    g.store(g.sum_into(parts, L, "x-K"), K);
+    g.store(g.sum_into(parts, LR, "x-K"), K);
     g.execute();
+}
+
+/// the exchange of the sets x with the functions in several groups, in tiles of `tile` pairs (0: one)
+DeviceFunctions exchange_grouped(World& world, const ExchangeSets& x, DeviceOperatorCache& cache, std::size_t tile,
+                                 std::shared_ptr<const DeviceSupBounds> sup) {
+    const DeviceLayout LO = layout_of(*x.ket), LR = layout_of(*x.arg);
+    // The rounds, each cut into parts of at most `tile` pairs: every block of the round
+    // contributes a chunk of its pairs to each part (the first chunk is never empty, so the
+    // first part, which starts K, reaches every group). Consecutive parts form the tiles.
+    const auto off_o = [&](int b) { return long(LO->offset(mra::FunctionGroup(b))); };
+    const auto size_o = [&](int b) { return long(LO->group_size(mra::FunctionGroup(b))); };
+    const auto off_r = [&](int b) { return long(LR->offset(mra::FunctionGroup(b))); };
+    const auto size_r = [&](int b) { return long(LR->group_size(mra::FunctionGroup(b))); };
+    const auto rounds = x.symmetric ? exchange_rounds(int(LO->num_groups()))
+                                    : exchange_rounds(int(LO->num_groups()), int(LR->num_groups()));
+    std::vector<std::vector<PairChunk>> parts;
+    for (const auto& round : rounds) {
+        std::vector<PairChunk> blocks;
+        std::size_t npairs = 0;
+        for (const auto& [a, b] : round) {
+            PairChunk q{a, b, {}};
+            for (long k = off_o(a); k < off_o(a) + size_o(a); ++k)
+                for (long i = (x.symmetric && a == b) ? k : off_r(b); i < off_r(b) + size_r(b); ++i)
+                    q.pairs.emplace_back(k, i);
+            npairs += q.pairs.size();
+            blocks.push_back(std::move(q));
+        }
+        // part k holds chunk k of every block, chunks of ceil(T/m) of a block's T pairs; m
+        // grows until each part fits a tile, or the chunks are single pairs
+        std::size_t max_block = 0;
+        for (const PairChunk& q : blocks) max_block = std::max(max_block, q.pairs.size());
+        const auto part_pairs = [&](std::size_t m, std::size_t k) {
+            std::size_t n = 0;
+            for (const PairChunk& q : blocks) {
+                const std::size_t c = (q.pairs.size() + m - 1) / m;
+                n += std::min(q.pairs.size(), (k + 1) * c) - std::min(q.pairs.size(), k * c);
+            }
+            return n;
+        };
+        std::size_t m = (tile == 0) ? 1 : std::max<std::size_t>(1, (npairs + tile - 1) / tile);
+        while (tile != 0 && m < max_block && part_pairs(m, 0) > tile) ++m;
+        for (std::size_t k = 0; k < m; ++k) {
+            std::vector<PairChunk> part;
+            for (const PairChunk& q : blocks) {
+                const std::size_t c = (q.pairs.size() + m - 1) / m;   // chunk size
+                const std::size_t p0 = std::min(k * c, q.pairs.size()), p1 = std::min(p0 + c, q.pairs.size());
+                if (p0 < p1) part.push_back({q.a, q.b, {q.pairs.begin() + p0, q.pairs.begin() + p1}});
+            }
+            if (!part.empty()) parts.push_back(std::move(part));
+        }
+    }
+    const auto npairs = [](const std::vector<PairChunk>& part) {
+        std::size_t n = 0;
+        for (const PairChunk& q : part) n += q.pairs.size();
+        return n;
+    };
+    DeviceFunctions K;
+    for (std::size_t r0 = 0; r0 < parts.size();) {
+        std::vector<PairChunk> chunks = parts[r0];
+        std::size_t r1 = r0 + 1, count = npairs(parts[r0]);
+        while (r1 < parts.size() && (tile == 0 || count + npairs(parts[r1]) <= tile)) {
+            count += npairs(parts[r1]);
+            chunks.insert(chunks.end(), parts[r1].begin(), parts[r1].end());
+            ++r1;
+        }
+        exchange_tile_grouped(world, x, cache, chunks, K, sup);
+        r0 = r1;
+    }
+    return K;
+}
+
+/// whether a and b have the same groups of the same sizes
+bool same_groups(const DeviceLayout& a, const DeviceLayout& b) {
+    if (a->num_groups() != b->num_groups()) return false;
+    for (mra::FunctionGroup g = 0; g < a->num_groups(); ++g)
+        if (a->offset(g) != b->offset(g) || a->group_size(g) != b->group_size(g)) return false;
+    return true;
 }
 
 } // namespace
 
-DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, DeviceOperatorCache& cache,
-                                std::size_t tile, double min_nodes_per_orbital, bool apply_screen) {
-    const long N = long(psi.size());
+DeviceFunctions device_exchange(World& world, DeviceFunctions& bra, DeviceFunctions& ket, DeviceFunctions& arg,
+                                bool symmetric, double lo, DeviceOperatorCache& cache, std::size_t tile,
+                                double min_nodes_per_orbital, bool apply_screen) {
+    MADNESS_CHECK_THROW(bra.size() == ket.size(), "device_exchange: bra and ket of different sizes");
+    MADNESS_CHECK_THROW(same_groups(layout_of(bra), layout_of(ket)),
+                        "device_exchange: bra and ket in different groups");
+    // the symmetric pairs k <= i walk the kets as the arguments (cf. the host Exchange, which takes
+    // the general path for any other set)
+    MADNESS_CHECK_THROW(!symmetric || &arg == &ket, "device_exchange: symmetric needs the kets as the argument");
+    const ExchangeSets x{&bra, &ket, &arg, symmetric};
+    const long N = long(ket.size()), M = long(arg.size());
     const double thresh = FunctionDefaults<3>::get_thresh();
     // the screening of the products, as the host Exchange's mul_sparse(..., mul_tol)
     const double mul_tol = thresh * 0.1;
     if (!cache.exchange_op) cache.exchange_op = poperatorT(CoulombOperatorPtr(world, lo, thresh));
-    if (tile == device_exchange_auto_tile) tile = device_exchange_tile(world, psi, min_nodes_per_orbital);
+    const double npairs = symmetric ? double(N) * double(N + 1) / 2 : double(N) * double(M);
+    if (tile == device_exchange_auto_tile)
+        tile = exchange_tile(world, ket, &arg == &ket ? nullptr : &arg, npairs, min_nodes_per_orbital);
 
-    // the destination screen of the potentials (hfex_apply_screen): the orbitals' sup bounds, once
+    // the destination screen of the potentials (hfex_apply_screen): the kets' sup bounds, once
     // for all tiles
     std::shared_ptr<const DeviceSupBounds> sup;
     if (apply_screen) {
         const double t0 = wall_time();
         {
             DeviceRange range("Exchange sup bounds");
-            sup = std::make_shared<const DeviceSupBounds>(device_sup_bounds(world, psi));
+            sup = std::make_shared<const DeviceSupBounds>(device_sup_bounds(world, ket));
         }
         if (world.rank() == 0)
             print("device exchange: apply screen, sup bounds of", sup->size(), "orbitals in", sup->num_boxes(),
                   "boxes in", wall_time() - t0, "s");
     }
 
-    const DeviceLayout L = layout_of(psi);
-    if (L->num_groups() > 1) {
-        // The rounds, each cut into parts of at most `tile` pairs: every block of the round
-        // contributes a chunk of its pairs to each part (the first chunk is never empty, so the
-        // first part, which starts K, reaches every group). Consecutive parts form the tiles.
-        const auto off = [&](int b) { return long(L->offset(mra::FunctionGroup(b))); };
-        const auto size = [&](int b) { return long(L->group_size(mra::FunctionGroup(b))); };
-        std::vector<std::vector<PairChunk>> parts;
-        for (const auto& round : exchange_rounds(L->num_groups())) {
-            std::vector<PairChunk> blocks;
-            std::size_t npairs = 0;
-            for (const auto& [a, b] : round) {
-                PairChunk q{a, b, {}};
-                for (long i = off(a); i < off(a) + size(a); ++i)
-                    for (long j = (a == b ? i : off(b)); j < off(b) + size(b); ++j) q.pairs.emplace_back(i, j);
-                npairs += q.pairs.size();
-                blocks.push_back(std::move(q));
-            }
-            // part k holds chunk k of every block, chunks of ceil(T/m) of a block's T pairs; m
-            // grows until each part fits a tile, or the chunks are single pairs
-            std::size_t max_block = 0;
-            for (const PairChunk& q : blocks) max_block = std::max(max_block, q.pairs.size());
-            const auto part_pairs = [&](std::size_t m, std::size_t k) {
-                std::size_t n = 0;
-                for (const PairChunk& q : blocks) {
-                    const std::size_t c = (q.pairs.size() + m - 1) / m;
-                    n += std::min(q.pairs.size(), (k + 1) * c) - std::min(q.pairs.size(), k * c);
-                }
-                return n;
-            };
-            std::size_t m = (tile == 0) ? 1 : std::max<std::size_t>(1, (npairs + tile - 1) / tile);
-            while (tile != 0 && m < max_block && part_pairs(m, 0) > tile) ++m;
-            for (std::size_t k = 0; k < m; ++k) {
-                std::vector<PairChunk> part;
-                for (const PairChunk& q : blocks) {
-                    const std::size_t c = (q.pairs.size() + m - 1) / m;   // chunk size
-                    const std::size_t p0 = std::min(k * c, q.pairs.size()), p1 = std::min(p0 + c, q.pairs.size());
-                    if (p0 < p1) part.push_back({q.a, q.b, {q.pairs.begin() + p0, q.pairs.begin() + p1}});
-                }
-                if (!part.empty()) parts.push_back(std::move(part));
-            }
-        }
-        const auto npairs = [](const std::vector<PairChunk>& part) {
-            std::size_t n = 0;
-            for (const PairChunk& q : part) n += q.pairs.size();
-            return n;
-        };
-        DeviceFunctions K;
-        for (std::size_t r0 = 0; r0 < parts.size();) {
-            std::vector<PairChunk> chunks = parts[r0];
-            std::size_t r1 = r0 + 1, count = npairs(parts[r0]);
-            while (r1 < parts.size() && (tile == 0 || count + npairs(parts[r1]) <= tile)) {
-                count += npairs(parts[r1]);
-                chunks.insert(chunks.end(), parts[r1].begin(), parts[r1].end());
-                ++r1;
-            }
-            exchange_tile_grouped(world, psi, cache, chunks, K, sup);
-            r0 = r1;
-        }
-        return K;
-    }
+    if (layout_of(ket)->num_groups() > 1 || layout_of(arg)->num_groups() > 1)
+        return exchange_grouped(world, x, cache, tile, sup);
 
+    // the pairs (k, i): with the symmetry k <= i of the orbitals, otherwise every ket with every argument
     std::vector<std::pair<long, long>> pairs;
-    for (long i = 0; i < N; ++i)
-        for (long j = i; j < N; ++j) pairs.emplace_back(i, j);
+    for (long k = 0; k < N; ++k)
+        for (long i = symmetric ? k : 0; i < (symmetric ? N : M); ++i) pairs.emplace_back(k, i);
     if (tile == 0) tile = pairs.size();
 
     // Tiles per graph (MRA_TTG_EXCHANGE_OVERLAP, default exchange_overlap_tiles): within a graph,
@@ -591,22 +690,25 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
     DeviceFunctions K;
     for (std::size_t t0 = 0; t0 < ntiles; t0 += per_graph) {
         DeviceGraph g(world, "exchange");
-        auto f = g.feed(psi, true);
+        // each set fed once, also when it has several roles
+        auto f_bra = g.feed(bra, true);
+        auto f_ket = (&ket == &bra) ? f_bra : g.feed(ket, true);
+        auto f_arg = (&arg == &ket) ? f_ket : (&arg == &bra) ? f_bra : g.feed(arg, true);
         std::optional<DeviceGraph::Functions> acc;   // the contributions of this graph's tiles so far
         std::optional<DeviceGraph::Result> prev_v;   // the norms of the latest tile's V
         for (std::size_t t = t0; t < std::min(ntiles, t0 + per_graph); ++t) {
             const std::size_t p0 = t * tile;
             const long T = long(std::min(tile, pairs.size() - p0));
-            // the directed products of this tile: (target, source, pair)
+            // the directed products of this tile: (target argument, source ket, pair)
             struct Directed { long target, source, pair; };
             std::vector<Directed> dirs;
             for (long p = 0; p < T; ++p) {
-                const auto [i, j] = pairs[p0 + p];
-                dirs.push_back({i, j, p});
-                if (i != j) dirs.push_back({j, i, p});
+                const auto [k, i] = pairs[p0 + p];
+                dirs.push_back({i, k, p});
+                if (symmetric && k != i) dirs.push_back({k, i, p});
             }
             const long D = long(dirs.size());
-            Tensor<double> Ua(N, T), Ub(N, T), Uc(N, D), Uw(T, D), Us(D, N);
+            Tensor<double> Ua(N, T), Ub(M, T), Uc(N, D), Uw(T, D), Us(D, M);
             for (long p = 0; p < T; ++p) {
                 Ua(pairs[p0 + p].first, p) = 1.0;
                 Ub(pairs[p0 + p].second, p) = 1.0;
@@ -616,24 +718,26 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
                 Uw(dirs[d].pair, d) = 1.0;
                 Us(d, dirs[d].target) = 1.0;
             }
-            // a selection from the orbitals: right away, or once the V whose norms are `after` is
-            // complete (the orbitals' nodes wait in the transform until then)
-            const auto select = [&](const Tensor<double>& U, std::optional<DeviceGraph::Result> after,
-                                    const char* name) {
+            // a selection from a set: right away, or once the V whose norms are `after` is
+            // complete (the set's nodes wait in the transform until then)
+            const auto select = [&](DeviceGraph::Functions f, const Tensor<double>& U,
+                                    std::optional<DeviceGraph::Result> after, const char* name) {
                 if (!after) return g.transform(f, U, 0.0, name);
                 auto m = g.decide(*after, [U](const Tensor<double>&) { return U; });
                 return g.transform(f, m, std::size_t(U.dim(1)), 0.0);
             };
             // [ttg: transform x2 + multiply + compress/truncate], after the previous tile's V
-            auto pair = g.multiply(select(Ua, prev_v, "x-A"), select(Ub, prev_v, "x-B"), thresh, "x-pair", mul_tol);
+            auto pair = g.multiply(select(f_bra, Ua, prev_v, "x-A"), select(f_arg, Ub, prev_v, "x-B"), thresh,
+                                   "x-pair", mul_tol);
             // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
             auto v = g.convolution(cache.exchange_op, pair, thresh, &cache,
-                                   exchange_pair_screen(sup, {pairs.begin() + p0, pairs.begin() + p0 + T}));
+                                   exchange_pair_screen(sup, {pairs.begin() + p0, pairs.begin() + p0 + T}, symmetric));
             prev_v = g.norms(v);
             // [ttg: transform x2 + multiply + compress + transform (sum over the sources)]; the
-            // sources (2T functions) are selected once V is complete, not held through the convolution
-            auto kp = g.transform(g.multiply(select(Uc, prev_v, "x-C"), g.transform(v, Uw, 0.0, "x-W"), 0.0, "x-dir",
-                                             mul_tol),
+            // sources (the kets of 2T or T directed products) are selected once V is complete, not
+            // held through the convolution
+            auto kp = g.transform(g.multiply(select(f_ket, Uc, prev_v, "x-C"), g.transform(v, Uw, 0.0, "x-W"), 0.0,
+                                             "x-dir", mul_tol),
                                   Us, 0.0, "x-sum");
             acc = acc ? g.gaxpy(1.0, *acc, 1.0, kp, 0.0) : kp;
         }
@@ -645,6 +749,11 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, D
         g.execute();
     }
     return K;
+}
+
+DeviceFunctions device_exchange(World& world, DeviceFunctions& psi, double lo, DeviceOperatorCache& cache,
+                                std::size_t tile, double min_nodes_per_orbital, bool apply_screen) {
+    return device_exchange(world, psi, psi, psi, true, lo, cache, tile, min_nodes_per_orbital, apply_screen);
 }
 
 } // namespace madness

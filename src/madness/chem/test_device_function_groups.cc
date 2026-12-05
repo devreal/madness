@@ -136,12 +136,28 @@ int run(World& world, const std::map<std::string, std::string>& args) {
     compress(world, psi);
     V.compress();
     const functionT like = psi.front();
+    // for the exchange with its own bra and argument: a bra as nemo's R^2 nemo (a positive weight
+    // times the orbitals), and M != N other functions to apply K to
+    const functionT w = FunctionFactory<double, 3>(world).functor([](const coord_3d& r) {
+        return 1.0 + 0.5 * std::exp(-(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]));
+    });
+    vecfuncT bra = mul(world, w, psi);
+    truncate(world, bra);
+    const long M = std::max(1L, N - 2);
+    vecfuncT arg;
+    for (long i = 0; i < M; ++i) arg.push_back(random_gaussians(3, exps));
+    truncate(world, arg);
+    normalize(world, arg);
+    compress(world, bra);
+    compress(world, arg);
     poperatorT coulop(CoulombOperatorPtr(world, 1e-6, thresh));
 
     Tensor<double> kin_one;   // the kinetic matrix with one group
     vecfuncT rneg_one;        // the BSH residual with one group, and its norms
     vecfuncT K_one;           // the exchange with one group
     vecfuncT Ks_one;          // the exchange with the destination screen, with one group
+    vecfuncT Kn_ref, Kg_ref;  // the host's exchange with a bra of its own: symmetric, and applied to arg
+    vecfuncT Kn_one, Kg_one, Kgs_one;   // the same on the device with one group; Kg screened
     std::vector<double> rnorm_one;
     std::vector<vecfuncT> rneg_full_one(2);   // with a Fock matrix that couples all orbitals, per tiling
     for (int nb : {1, 2, 3}) {
@@ -318,6 +334,82 @@ int run(World& world, const std::map<std::string, std::string>& args) {
                       tag + "screened exchange in tiles of " + std::to_string(tile) + ", against one group",
                       rel_diff(world, Ks_one, K_t, like), tol);
             }
+        }
+
+        // the exchange with a bra of its own (nemo's R^2 nemo) and with other functions as the
+        // argument (the host Exchange's general path): against the host, and with groups and in
+        // tiles against one group. The general path with bra = ket = arg forms each pair of the
+        // symmetric exchange twice, so it matches that.
+        {
+            const double xtol = std::stod(get("xtol", "1e-4"));
+            const double stol = std::stod(get("stol", "1e-5"));
+            if (nb == 1) {
+                const auto host = [&](const vecfuncT& f, bool symmetric) {
+                    Exchange<double, 3> K(world, 1e-4, thresh);
+                    K.set_bra_and_ket(bra, psi);
+                    K.set_symmetric(symmetric);
+                    K.set_algorithm(Exchange<double, 3>::small_memory);
+                    return K(f);
+                };
+                Kn_ref = host(psi, true);
+                Kg_ref = host(arg, false);
+                // the host exchange leaves its operands in another form
+                compress(world, psi);
+                compress(world, bra);
+                compress(world, arg);
+                compress(world, Kn_ref);
+                compress(world, Kg_ref);
+            }
+            DeviceFunctions bra_d = device_upload(world, bra), arg_d = device_upload(world, arg);
+            DeviceOperatorCache cache;
+
+            DeviceFunctions K_g = device_exchange(world, psi_d, psi_d, psi_d, false, 1e-4, cache, 0);
+            check(world, rel_diff(world, K_one, K_g, like) < stol, tag + "general exchange of the orbitals, against the symmetric one",
+                  rel_diff(world, K_one, K_g, like), stol);
+
+            DeviceFunctions K_n = device_exchange(world, bra_d, psi_d, psi_d, true, 1e-4, cache, 0);
+            if (nb == 1) Kn_one = device_download(world, K_n, like);
+            check(world, rel_diff(world, Kn_ref, K_n, like) < xtol, tag + "exchange with a bra, against the host",
+                  rel_diff(world, Kn_ref, K_n, like), xtol);
+            check(world, rel_diff(world, Kn_one, K_n, like) < tol, tag + "exchange with a bra, against one group",
+                  rel_diff(world, Kn_one, K_n, like), tol);
+            DeviceFunctions K_ng = device_exchange(world, bra_d, psi_d, psi_d, false, 1e-4, cache, 0);
+            check(world, rel_diff(world, Kn_one, K_ng, like) < stol,
+                  tag + "general exchange with a bra, against the symmetric one", rel_diff(world, Kn_one, K_ng, like), stol);
+            for (std::size_t tile : {1, 4}) {
+                DeviceFunctions K_t = device_exchange(world, bra_d, psi_d, psi_d, true, 1e-4, cache, tile);
+                check(world, rel_diff(world, Kn_one, K_t, like) < tol,
+                      tag + "exchange with a bra in tiles of " + std::to_string(tile) + ", against one group",
+                      rel_diff(world, Kn_one, K_t, like), tol);
+            }
+
+            DeviceFunctions K_a = device_exchange(world, bra_d, psi_d, arg_d, false, 1e-4, cache, 0);
+            if (nb == 1) Kg_one = device_download(world, K_a, like);
+            check(world, K_a.size() == std::size_t(M), tag + "exchange applied to other functions: one per argument",
+                  double(K_a.size()), double(M));
+            check(world, rel_diff(world, Kg_ref, K_a, like) < xtol, tag + "exchange applied to other functions, against the host",
+                  rel_diff(world, Kg_ref, K_a, like), xtol);
+            check(world, rel_diff(world, Kg_one, K_a, like) < tol,
+                  tag + "exchange applied to other functions, against one group", rel_diff(world, Kg_one, K_a, like), tol);
+            for (std::size_t tile : {1, 4}) {
+                DeviceFunctions K_t = device_exchange(world, bra_d, psi_d, arg_d, false, 1e-4, cache, tile);
+                check(world, rel_diff(world, Kg_one, K_t, like) < tol,
+                      tag + "exchange applied to other functions in tiles of " + std::to_string(tile) + ", against one group",
+                      rel_diff(world, Kg_one, K_t, like), tol);
+            }
+            DeviceFunctions K_as = device_exchange(world, bra_d, psi_d, arg_d, false, 1e-4, cache, 0, 0.0, true);
+            if (nb == 1) Kgs_one = device_download(world, K_as, like);
+            check(world, rel_diff(world, Kg_one, K_as, like) < stol,
+                  tag + "screened exchange applied to other functions, against unscreened", rel_diff(world, Kg_one, K_as, like), stol);
+            check(world, rel_diff(world, Kgs_one, K_as, like) < tol,
+                  tag + "screened exchange applied to other functions, against one group", rel_diff(world, Kgs_one, K_as, like), tol);
+            bool refused = false;
+            try {
+                device_exchange(world, bra_d, psi_d, arg_d, true, 1e-4, cache, 0);
+            } catch (const MadnessException&) {
+                refused = true;
+            }
+            check(world, refused, tag + "symmetric exchange applied to other functions: refused", 0.0, 0.0);
         }
 
         // a transform block-diagonal in the groups

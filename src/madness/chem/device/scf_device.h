@@ -461,6 +461,23 @@ namespace madness {
                                     std::size_t tile = device_exchange_auto_tile,
                                     double min_nodes_per_orbital = 0.0, bool apply_screen = false);
 
+    /// The exchange with separate bra, ket and argument (cf. the host Exchange's set_bra_and_ket and
+    /// set_symmetric): K arg_i = sum_k ket_k G(bra_k arg_i), summed over all kets (the occupied
+    /// orbitals, weight one each), e.g. bra = R^2 nemo, ket = nemo for nemo. bra and ket must be of
+    /// one size and in the same groups (as uploaded); arg may be any set (e.g., response functions).
+    ///
+    /// With symmetric, arg must be ket (the same object, checked) and bra_k ket_i = bra_i ket_k (not
+    /// checked; true for bra = R^2 ket): the pairs k <= i are formed once and each contributes to
+    /// both K ket_i and K ket_k, half the work. Without it, every ket is paired with every argument.
+    /// With apply_screen, the screen uses the kets' sup bounds (each potential is multiplied by
+    /// ket_k, and with symmetric also by ket_i). tile, min_nodes_per_orbital as above (pairs of
+    /// either kind; sized for the larger of the kets and the arguments). bra, ket and arg are kept;
+    /// K is in arg's groups.
+    DeviceFunctions device_exchange(World& world, DeviceFunctions& bra, DeviceFunctions& ket, DeviceFunctions& arg,
+                                    bool symmetric, double lo, DeviceOperatorCache& cache,
+                                    std::size_t tile = device_exchange_auto_tile,
+                                    double min_nodes_per_orbital = 0.0, bool apply_screen = false);
+
     /// sum_i occ_i psi_i^2, compressed, with the process map of `like`; psi is kept
     functionT device_density(World& world, DeviceFunctions& psi, const tensorT& occ, const functionT& like);
 
