@@ -153,9 +153,12 @@ namespace madness {
         /// tol unless tol == 0. With a cache, the MRA-TTG operator made for op is kept there and
         /// reused, with every level of 1D matrices it generated, while op stays the same. With a
         /// screen, the result of function i in a box is computed only to the accuracy the screen's
-        /// factor there leaves (DeviceConvolutionScreen).
+        /// factor there leaves (DeviceConvolutionScreen). With compact, result nodes that hold many
+        /// blocks that came out zero are copied into nodes allocated for their non-zero functions
+        /// as soon as they are final (less memory, one more task per such node; MRA_CONV_COMPACT
+        /// overrides it, MRA_CONV_COMPACT_MIN_ZERO sets the share of zero blocks, default 50%).
         Functions convolution(const poperatorT& op, Functions in, double tol, DeviceOperatorCache* cache = nullptr,
-                              DeviceConvolutionScreen screen = {});
+                              DeviceConvolutionScreen screen = {}, bool compact = false);
         /// ops[i](in_i), one operator per function (e.g., the BSH operators of the orbitals), compressed
         /// and truncated with tol unless tol == 0. With a cache, the MRA-TTG operator reuses the 1D
         /// matrices of the term tables kept there (DeviceOperatorCache::bsh_tables) if they hold all of

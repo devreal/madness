@@ -86,6 +86,13 @@ namespace madness {
 /// trees gave. 5 keeps a factor of two; exchange_max_pairs_default then decides the tile on
 /// water47 throughout.
 static constexpr double exchange_pair_trees = 5.0;
+/// whether the potentials' convolutions compact their result nodes (DeviceGraph::convolution's
+/// compact; MRA_CONV_COMPACT=1 turns it on): a node is allocated for every function of its sources and
+/// keeps the blocks that come out zero. Compacting cuts the potentials ~4x (water20 HF at k=8, one
+/// A100: 9.8 -> 2.3 MB per pair) but not what limits the tile, the pair products: the same tiles
+/// took ~1 % longer, and tiles 7-14 % larger than exchange_pair_trees allows were slower with
+/// compaction as without it.
+static constexpr bool exchange_compact = false;
 /// the exchange tiles per graph, overlapped (see device_exchange; MRA_TTG_EXCHANGE_OVERLAP overrides
 /// it, 1: one graph per tile)
 static constexpr std::size_t exchange_overlap_tiles = 4;
@@ -530,7 +537,7 @@ void exchange_tile_grouped(World& world, const ExchangeSets& x, DeviceOperatorCa
     std::vector<std::pair<long, long>> set_pairs;
     for (const Block& B : blocks) set_pairs.insert(set_pairs.end(), B.pairs.begin(), B.pairs.end());
     auto v = g.convolution(cache.exchange_op, pair, thresh, &cache,
-                           exchange_pair_screen(sup, std::move(set_pairs), x.symmetric));
+                           exchange_pair_screen(sup, std::move(set_pairs), x.symmetric), exchange_compact);
     // [ttg: regroup x2 + transform x2 + multiply + compress + transform], per directed set
     auto C = g.transform(g.regroup(f_ket, LS, targets(to_s), "x-to-C"), Uc, LD, 0.0, "x-C");
     auto W = g.transform(g.regroup(v, LV, targets(v_to), "x-to-W"), Uw, LD, 0.0, "x-W");
@@ -733,7 +740,8 @@ DeviceFunctions exchange_impl(World& world, DeviceFunctions& bra, DeviceFunction
                                    "x-pair", mul_tol);
             // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
             auto v = g.convolution(cache.exchange_op, pair, thresh, &cache,
-                                   exchange_pair_screen(sup, {pairs.begin() + p0, pairs.begin() + p0 + T}, symmetric));
+                                   exchange_pair_screen(sup, {pairs.begin() + p0, pairs.begin() + p0 + T}, symmetric),
+                                   exchange_compact);
             prev_v = g.norms(v);
             // [ttg: transform x2 + multiply + compress + transform (sum over the sources)]; the
             // sources (the kets of 2T or T directed products) are selected once V is complete, not
@@ -759,8 +767,20 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& bra, DeviceFuncti
                                 bool symmetric, double lo, DeviceOperatorCache& cache, std::size_t tile,
                                 double min_nodes_per_orbital, bool apply_screen) {
     device_ops::convolution_screen_stats(); // reset
+    device_ops::convolution_compact_stats(); // reset
     DeviceFunctions K = exchange_impl(world, bra, ket, arg, symmetric, lo, cache, tile, min_nodes_per_orbital,
                                       apply_screen);
+    {
+        const auto cs = device_ops::convolution_compact_stats();
+        std::array<double, 4> cv;
+        for (int i = 0; i < 4; ++i) cv[i] = double(cs[i]);
+        world.gop.sum(cv.data(), cv.size());
+        const long N = long(ket.size()), M = long(arg.size());
+        const double npairs = symmetric ? double(N) * double(N + 1) / 2 : double(N) * double(M);
+        if (world.rank() == 0 && cv[0] > 0)
+            print("device exchange compaction:", std::size_t(cv[0]), "nodes,", cv[1] / npairs / 1e6, "->",
+                  cv[2] / npairs / 1e6, "MB per pair; all-zero nodes left", std::size_t(cv[3]));
+    }
     if (apply_screen) {
         // the contributions (source box -> neighbor box) of the potentials' convolutions that the
         // operator test kept, and those the destination screen dropped of them

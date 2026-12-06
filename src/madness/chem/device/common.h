@@ -479,10 +479,14 @@ TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& f
                      MatrixEdge U, NodeEdge in, NodeEdge out, const std::string& name, double screen_tol = 0.0);
 TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NodeEdge out,
                        const mra::GaussianConvolutionOperator<double, 3>& op, double thresh, int truncate_mode,
-                       double cell_min_width, const std::string& name, DeviceConvolutionScreen screen = {});
+                       double cell_min_width, const std::string& name, DeviceConvolutionScreen screen = {},
+                       bool compact = false);
 /// the destination screens' contribution counts of this process since the last call, reset:
 /// (contributions that passed the operator test, those of them the screen dropped)
 std::pair<std::uint64_t, std::uint64_t> convolution_screen_stats();
+/// result-node compaction (MRA_CONV_COMPACT): compacted nodes, bytes before, bytes after, all-zero
+/// allocated nodes left as they are; reset
+std::array<std::uint64_t, 4> convolution_compact_stats();
 
 /// the nodes of a device vector on `out`, on the maps of `layout` (null: its own, layout_of);
 /// keep: leave them in the vector

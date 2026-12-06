@@ -39,7 +39,8 @@ namespace device_ops {
 
 TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NodeEdge out,
                        const mra::GaussianConvolutionOperator<double, 3>& op, double thresh, int truncate_mode,
-                       double cell_min_width, const std::string& name, DeviceConvolutionScreen screen) {
+                       double cell_min_width, const std::string& name, DeviceConvolutionScreen screen,
+                       bool compact) {
     mra::ConvolutionScreen<double, 3> mra_screen;
     if (screen) {
         mra_screen = [screen = std::move(screen)](const mra::Key<3>& key, mra::size_type offset, mra::size_type n,
@@ -48,10 +49,12 @@ TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge 
         };
     }
     return mra::make_convolution(fns, K, in, out, op, thresh, truncate_mode, cell_min_width, name,
-                                 device_procmap(fns), device_devicemap(fns), std::move(mra_screen));
+                                 device_procmap(fns), device_devicemap(fns), std::move(mra_screen), compact);
 }
 
 std::pair<std::uint64_t, std::uint64_t> convolution_screen_stats() { return mra::conv_screen_stats(); }
+
+std::array<std::uint64_t, 4> convolution_compact_stats() { return mra::conv_compact_stats(); }
 
 } // namespace device_ops
 } // namespace madness
