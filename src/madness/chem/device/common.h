@@ -480,6 +480,9 @@ TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& f
 TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NodeEdge out,
                        const mra::GaussianConvolutionOperator<double, 3>& op, double thresh, int truncate_mode,
                        double cell_min_width, const std::string& name, DeviceConvolutionScreen screen = {});
+/// the destination screens' contribution counts of this process since the last call, reset:
+/// (contributions that passed the operator test, those of them the screen dropped)
+std::pair<std::uint64_t, std::uint64_t> convolution_screen_stats();
 
 /// the nodes of a device vector on `out`, on the maps of `layout` (null: its own, layout_of);
 /// keep: leave them in the vector

@@ -626,9 +626,11 @@ bool same_groups(const DeviceLayout& a, const DeviceLayout& b) {
 
 } // namespace
 
-DeviceFunctions device_exchange(World& world, DeviceFunctions& bra, DeviceFunctions& ket, DeviceFunctions& arg,
-                                bool symmetric, double lo, DeviceOperatorCache& cache, std::size_t tile,
-                                double min_nodes_per_orbital, bool apply_screen) {
+namespace {
+
+DeviceFunctions exchange_impl(World& world, DeviceFunctions& bra, DeviceFunctions& ket, DeviceFunctions& arg,
+                              bool symmetric, double lo, DeviceOperatorCache& cache, std::size_t tile,
+                              double min_nodes_per_orbital, bool apply_screen) {
     MADNESS_CHECK_THROW(bra.size() == ket.size(), "device_exchange: bra and ket of different sizes");
     MADNESS_CHECK_THROW(same_groups(layout_of(bra), layout_of(ket)),
                         "device_exchange: bra and ket in different groups");
@@ -747,6 +749,28 @@ DeviceFunctions device_exchange(World& world, DeviceFunctions& bra, DeviceFuncti
             g.store(g.gaxpy(1.0, g.feed(K, false), 1.0, *acc, 0.0), K);
         }
         g.execute();
+    }
+    return K;
+}
+
+} // namespace
+
+DeviceFunctions device_exchange(World& world, DeviceFunctions& bra, DeviceFunctions& ket, DeviceFunctions& arg,
+                                bool symmetric, double lo, DeviceOperatorCache& cache, std::size_t tile,
+                                double min_nodes_per_orbital, bool apply_screen) {
+    device_ops::convolution_screen_stats(); // reset
+    DeviceFunctions K = exchange_impl(world, bra, ket, arg, symmetric, lo, cache, tile, min_nodes_per_orbital,
+                                      apply_screen);
+    if (apply_screen) {
+        // the contributions (source box -> neighbor box) of the potentials' convolutions that the
+        // operator test kept, and those the destination screen dropped of them
+        auto [candidates, pruned] = device_ops::convolution_screen_stats();
+        double c = double(candidates), p = double(pruned);
+        world.gop.sum(c);
+        world.gop.sum(p);
+        if (world.rank() == 0)
+            print("device exchange: apply screen dropped", std::size_t(p), "of", std::size_t(c),
+                  "convolution contributions (", c > 0 ? 100.0 * p / c : 0.0, "% )");
     }
     return K;
 }

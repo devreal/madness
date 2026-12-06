@@ -51,5 +51,7 @@ TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge 
                                  device_procmap(fns), device_devicemap(fns), std::move(mra_screen));
 }
 
+std::pair<std::uint64_t, std::uint64_t> convolution_screen_stats() { return mra::conv_screen_stats(); }
+
 } // namespace device_ops
 } // namespace madness
