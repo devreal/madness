@@ -105,6 +105,11 @@ namespace madness {
         struct Result { int id = -1; };
         /// a matrix computed while the graph executes
         struct Matrix { int id = -1; };
+        /// the squared norms of a set summed over the subtree of every node (mra::make_norm_tree),
+        /// computed once for the screened multiplies of selections of the set (see multiply)
+        struct NormTree { int id = -1; std::size_t size = 0; };
+        /// the norm tree of a selection of the set of a norm tree: function p is cols[p] of the set
+        struct NormSelection { NormTree tree; std::vector<long> cols; };
         using Decision = std::function<Tensor<double>(const Tensor<double>&)>;
 
         /// name: of the graph's dot file (set_device_dot_dir)
@@ -147,8 +152,13 @@ namespace madness {
         /// below the truncation tolerance of screen_tol * MUL_SCREENING_SAFETY there
         /// (mra::MultiplyScreening; always one tree level per task, see MRA_TTG_MULTIPLY_LEVELS).
         /// MRA_TTG_MULTIPLY_SCREEN=0 turns the screening off.
+        /// With screening, the norm trees of a and b are computed for this multiply, unless given as
+        /// a_norms or b_norms: then that factor must be the selection they describe, e.g. made by a
+        /// transform with one 1 per column (column p selecting cols[p]); its own norm tree is not
+        /// computed, only selected per node on the host (mra::make_norm_tree_select).
         Functions multiply(Functions a, Functions b, double tol, const std::string& name = "multiply",
-                           double screen_tol = 0.0);
+                           double screen_tol = 0.0, const NormSelection* a_norms = nullptr,
+                           const NormSelection* b_norms = nullptr);
         /// op(in_i) for one convolution operator (e.g., Coulomb), compressed and truncated with
         /// tol unless tol == 0. With a cache, the MRA-TTG operator made for op is kept there and
         /// reused, with every level of 1D matrices it generated, while op stays the same. With a
@@ -208,6 +218,9 @@ namespace madness {
         Result inner(Functions a, Functions b);
         /// ||a_i||
         Result norms(Functions a);
+        /// the norm tree of a (for multiply's a_norms and b_norms of selections of a); with norms,
+        /// also ||a_i|| (as norms(a), from the same norm computations) into *norms
+        NormTree norm_tree(Functions a, Result* norms = nullptr);
         /// 1/2 sum_axis <d psi_i|d psi_j> (abgv derivative)
         Result kinetic_matrix(Functions psi);
 

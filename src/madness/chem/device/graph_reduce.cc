@@ -141,6 +141,27 @@ DeviceGraph::Result DeviceGraph::norms(Functions a) {
     return Result{int(pimpl->results.size()) - 1};
 }
 
+DeviceGraph::NormTree DeviceGraph::norm_tree(Functions a, Result* norms) {
+    auto& g = pimpl->g;
+    const DeviceLayout layout = pimpl->get(a).layout;
+    MADNESS_CHECK_THROW(layout->num_groups() == 1, "DeviceGraph::norm_tree: functions in one group only");
+    std::optional<VectorEdge> norms_e;
+    if (norms) {
+        Impl::Res& r = pimpl->add_result(long(a.size), 0);
+        r.vector.emplace("norm_tree-norms");
+        r.layout = layout;
+        norms_e = *r.vector;
+        g.add(make_group_vector_sink(*r.vector, r.value, layout, "norm_sink"));
+        *norms = Result{int(pimpl->results.size()) - 1};
+    }
+    pimpl->norm_trees.push_back({NormTreeEdge("norm_tree"), PresentEdge("norm_tree-present"), layout});
+    const auto& nt = pimpl->norm_trees.back();
+    for (auto& tt : device_ops::make_norm_tree(make_mrattg_functionset(layout), g.K, pimpl->get(a).compressed,
+                                               nt.tree, nt.present, norms_e, "norm_tree"))
+        g.add(std::move(tt));
+    return NormTree{int(pimpl->norm_trees.size()) - 1, a.size};
+}
+
 DeviceGraph::Result DeviceGraph::kinetic_matrix(Functions psi) {
     using T = double;
     auto& g = pimpl->g;

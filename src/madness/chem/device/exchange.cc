@@ -64,6 +64,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <optional>
 #include "graph_impl.h"
 
@@ -731,6 +732,15 @@ DeviceFunctions exchange_impl(World& world, DeviceFunctions& bra, DeviceFunction
         auto f_arg = (&arg == &ket) ? f_ket : (&arg == &bra) ? f_bra : g.feed(arg, true);
         std::optional<DeviceGraph::Functions> acc;   // the contributions of this graph's tiles so far
         std::optional<DeviceGraph::Result> prev_v;   // the norms of the latest tile's V
+        // The norm trees the screened products need of their factors: A, B and C are selections
+        // of the orbitals, W of V, so their trees are selected from one tree of each set (computed
+        // once per graph for the orbitals) instead of computed per tile.
+        std::map<int, DeviceGraph::NormTree> orbital_trees;
+        const auto tree_of = [&](DeviceGraph::Functions f) {
+            auto it = orbital_trees.find(f.id);
+            if (it == orbital_trees.end()) it = orbital_trees.emplace(f.id, g.norm_tree(f)).first;
+            return it->second;
+        };
         for (std::size_t t = t0; t < std::min(ntiles, t0 + per_graph); ++t) {
             const std::size_t p0 = t * tile;
             const long T = long(std::min(tile, pairs.size() - p0));
@@ -761,19 +771,32 @@ DeviceFunctions exchange_impl(World& world, DeviceFunctions& bra, DeviceFunction
                 auto m = g.decide(*after, [U](const Tensor<double>&) { return U; });
                 return g.transform(f, m, std::size_t(U.dim(1)), 0.0);
             };
+            // the selected functions, for the norm trees
+            DeviceGraph::NormSelection na{tree_of(f_bra), {}}, nb{tree_of(f_arg), {}};
+            for (long p = 0; p < T; ++p) {
+                na.cols.push_back(pairs[p0 + p].first);
+                nb.cols.push_back(pairs[p0 + p].second);
+            }
             // [ttg: transform x2 + multiply + compress/truncate], after the previous tile's V
             auto pair = g.multiply(select(f_bra, Ua, prev_v, "x-A"), select(f_arg, Ub, prev_v, "x-B"), thresh,
-                                   "x-pair", mul_tol);
+                                   "x-pair", mul_tol, &na, &nb);
             // [ttg: nonstandard + convolution + compress/truncate], all pairs in one convolution
             auto v = g.convolution(cache.exchange_op, pair, thresh, &cache,
                                    exchange_pair_screen(sup, {pairs.begin() + p0, pairs.begin() + p0 + T}, symmetric),
                                    exchange_compact);
-            prev_v = g.norms(v);
+            // V's norm tree, for the directed products' screening; its norms arrive once V is complete
+            DeviceGraph::Result v_norms;
+            DeviceGraph::NormSelection nc{tree_of(f_ket), {}}, nw{g.norm_tree(v, &v_norms), {}};
+            for (long d = 0; d < D; ++d) {
+                nc.cols.push_back(dirs[d].source);
+                nw.cols.push_back(dirs[d].pair);
+            }
+            prev_v = v_norms;
             // [ttg: transform x2 + multiply + compress + transform (sum over the sources)]; the
             // sources (the kets of 2T or T directed products) are selected once V is complete, not
             // held through the convolution
             auto kp = g.transform(g.multiply(select(f_ket, Uc, prev_v, "x-C"), g.transform(v, Uw, 0.0, "x-W"), 0.0,
-                                             "x-dir", mul_tol),
+                                             "x-dir", mul_tol, &nc, &nw),
                                   Us, 0.0, "x-sum");
             acc = acc ? g.gaxpy(1.0, *acc, 1.0, kp, 0.0) : kp;
         }

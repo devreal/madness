@@ -79,6 +79,13 @@ struct DeviceGraph::Impl {
     std::vector<std::unique_ptr<Res>> results;
 
     std::vector<MatrixEdge> matrices;
+    /// the norm trees (norm_tree) and which functions have a node at each key
+    struct NormTreeEdges {
+        NormTreeEdge tree;
+        PresentEdge present;
+        DeviceLayout layout;
+    };
+    std::vector<NormTreeEdges> norm_trees;
     std::deque<vecfuncT> keepalive;   // host functions loaded into the graph; a deque, as loaders refer to its elements
     /// host functions stored from the graph, and where execute() hands them; a deque, as stores refer to its elements
     std::deque<vecfuncT> host_out;

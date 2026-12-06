@@ -53,6 +53,17 @@ TTPtr make_norm(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, Vec
     return mra::make_norm(fns, K, in, result, name, device_procmap(fns), device_devicemap(fns));
 }
 
+std::vector<TTPtr> make_norm_tree(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NormTreeEdge tree,
+                                  PresentEdge present, std::optional<VectorEdge> norms, const std::string& name) {
+    return mra::make_norm_tree<double, 3>(fns, K, in, tree, name, device_procmap(fns), device_devicemap(fns), present,
+                                          norms);
+}
+
+TTPtr make_norm_tree_select(const DeviceFunctionSet& fns_out, std::vector<mra::size_type> cols, NormTreeEdge tree,
+                            PresentEdge present, NormTreeEdge out, const std::string& name) {
+    return mra::make_norm_tree_select<double, 3>(std::move(cols), tree, present, out, name, device_procmap(fns_out));
+}
+
 namespace {
     /// MRA_TTG_TRANSFORM_SCREEN scales the screening tolerance (default 1; 0 disables screening)
     double transform_screen_factor() {

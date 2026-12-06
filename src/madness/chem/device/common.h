@@ -439,6 +439,10 @@ using NodeEdge = ttg::Edge<mra::Key<3>, mra::FunctionsCompressedNode<double, 3>>
 using RecEdge = ttg::Edge<mra::Key<3>, mra::FunctionsReconstructedNode<double, 3>>;
 using MatrixEdge = ttg::Edge<mra::Key<3>, mra::DenseTensor<double, 2>>;
 using VectorEdge = ttg::Edge<mra::Key<3>, mra::DenseTensor<double, 1>>;
+/// per key, the squared norms summed over the subtree (mra::make_norm_tree)
+using NormTreeEdge = ttg::Edge<mra::Key<3>, std::vector<double>>;
+/// per key, which functions have a node there (mra::make_norm_tree's `present`)
+using PresentEdge = ttg::Edge<mra::Key<3>, std::vector<char>>;
 using TTPtr = std::unique_ptr<ttg::TTBase>;
 
 /// The MRA-TTG operators the graphs of the SCF are built from, on the process and device maps
@@ -468,6 +472,14 @@ TTPtr make_truncate(const DeviceFunctionSet& fns, mra::size_type K, double thres
 TTPtr make_gaxpy(double scalarA, double scalarB, const DeviceFunctionSet& fns, mra::size_type K,
                  NodeEdge in1, NodeEdge in2, NodeEdge out, const char* name, bool forward = true);
 TTPtr make_norm(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, VectorEdge result, const char* name);
+/// the norm tree of the functions on `in` with which functions have a node at each key, and their
+/// norms at the root on `norms` (mra::make_norm_tree)
+std::vector<TTPtr> make_norm_tree(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NormTreeEdge tree,
+                                  PresentEdge present, std::optional<VectorEdge> norms, const std::string& name);
+/// the norm tree of the selection out_p = in_{cols[p]} of a set from the set's (mra::make_norm_tree_select),
+/// on the process map of fns_out
+TTPtr make_norm_tree_select(const DeviceFunctionSet& fns_out, std::vector<mra::size_type> cols, NormTreeEdge tree,
+                            PresentEdge present, NormTreeEdge out, const std::string& name);
 /// out_j = sum_i in_i U(i,j), U fixed; on the maps of fns_out. With screen_tol > 0, out_j is left
 /// zero at a node where sum_i |U(i,j)| ||in_i|| is at most the truncation tolerance of screen_tol
 /// there (mra::TransformScreening, with the truncate mode and cell width of FunctionDefaults<3>).

@@ -102,7 +102,8 @@ DeviceGraph::Functions DeviceGraph::apply_local_potential(Functions v, Functions
 }
 
 DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double tol, const std::string& name,
-                                             double screen_tol) {
+                                             double screen_tol, const NormSelection* a_norms,
+                                             const NormSelection* b_norms) {
     using T = double;
     MADNESS_CHECK_THROW(a.size == b.size || a.size == 1, "DeviceGraph::multiply: a must have the size of b, or 1");
     const DeviceLayout layout = pimpl->get(b).layout;
@@ -152,10 +153,37 @@ DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double to
                                                 FunctionDefaults<3>::get_cell_min_width()));
         return pimpl->add_functions(comp_e, layout);
     }
+    // the norm trees of the factors that are selections of a set with a norm tree: selected
+    // from it on the host instead of computed (MRA_TTG_SHARED_NORM_TREES=0: always computed)
+    static const bool shared_trees = [] {
+        const char* e = std::getenv("MRA_TTG_SHARED_NORM_TREES");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    auto selected = [&](const NormSelection* sel, std::size_t size, const DeviceLayout& fl,
+                        const std::string& suffix) -> std::optional<NormTreeEdge> {
+        if (!sel || !screening.enabled() || !shared_trees) return std::nullopt;
+        MADNESS_CHECK_THROW(sel->tree.id >= 0 && sel->tree.id < int(pimpl->norm_trees.size()),
+                            "DeviceGraph::multiply: invalid norm tree handle");
+        MADNESS_CHECK_THROW(sel->cols.size() == size, "DeviceGraph::multiply: a selection of another size");
+        if (fl->num_groups() != 1) return std::nullopt;
+        const auto& nt = pimpl->norm_trees[sel->tree.id];
+        std::vector<mra::size_type> cols;
+        for (long c : sel->cols) {
+            MADNESS_CHECK_THROW(c >= 0 && std::size_t(c) < sel->tree.size, "DeviceGraph::multiply: selected function out of range");
+            cols.push_back(mra::size_type(c));
+        }
+        NormTreeEdge out(name + suffix);
+        g.add(device_ops::make_norm_tree_select(make_mrattg_functionset(fl), std::move(cols), nt.tree, nt.present, out,
+                                                name + suffix));
+        return out;
+    };
+    auto dn_a = selected(a_norms, a.size, a_layout, "-dnorm_a_sel");
+    auto dn_b = selected(b_norms, b.size, layout, "-dnorm_b_sel");
     // multiplied in compressed form: the factors are not reconstructed for this
     g.add(mra::make_multiply_compressed<T, 3>(pimpl->domain(), make_mrattg_functionset(a_layout), fns, g.functiondata,
                                               g.K, a_e, pimpl->get(b).compressed, prod_e,
-                                              name, device_procmap(layout), device_devicemap(layout), screening));
+                                              name, device_procmap(layout), device_devicemap(layout), screening,
+                                              dn_a, dn_b));
     add_compress(g.tts, fns, g.K, g.functiondata, prod_e, comp_e, tol, name + "-compress");
     return pimpl->add_functions(comp_e, layout);
 }
