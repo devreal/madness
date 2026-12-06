@@ -116,6 +116,31 @@ static double exchange_max_pairs() {
     return double(exchange_max_pairs_default);
 }
 
+/// a factor on the pairs that fit into a tile by the memory estimate, before the cap
+/// (MRA_TTG_EXCHANGE_PAIRS_SCALE, default 1; for calibrating exchange_pair_trees)
+static double exchange_pairs_scale(World& world) {
+    if (const char* s = std::getenv("MRA_TTG_EXCHANGE_PAIRS_SCALE"); s != nullptr && *s != '\0') {
+        char* end = nullptr;
+        const double v = std::strtod(s, &end);
+        if (end != s && v > 0.0) return v;
+        if (world.rank() == 0) print("MRA_TTG_EXCHANGE_PAIRS_SCALE must be positive, ignoring", s);
+    }
+    return 1.0;
+}
+
+/// the share of each device memory pool given to a BSH residual or V*psi graph:
+/// MRA_TTG_BSH_POOL_SHARE if set, else the exchange's (exchange_pool_share)
+static double exchange_pool_share(World& world);
+static double bsh_pool_share(World& world) {
+    if (const char* s = std::getenv("MRA_TTG_BSH_POOL_SHARE"); s != nullptr && *s != '\0') {
+        char* end = nullptr;
+        const double v = std::strtod(s, &end);
+        if (end != s && v > 0.0 && v <= 1.0) return v;
+        if (world.rank() == 0) print("MRA_TTG_BSH_POOL_SHARE must be in (0, 1], ignoring", s);
+    }
+    return exchange_pool_share(world);
+}
+
 static double exchange_pool_share(World& world) {
     if (const char* s = std::getenv("MRA_TTG_EXCHANGE_POOL_SHARE"); s != nullptr && *s != '\0') {
         char* end = nullptr;
@@ -218,6 +243,7 @@ static std::size_t exchange_tile(World& world, DeviceFunctions& ket, DeviceFunct
     // K, the operator tables and the buffers PaRSEC keeps for reuse
     const double share = exchange_pool_share(world);
     double fit = items_that_fit(world, local_bytes_per_pair, share * local_pool);
+    if (fit > 0) fit = std::floor(fit * exchange_pairs_scale(world));
     const double max_pairs = exchange_max_pairs();
     if (fit < 0 && max_pairs <= 0) return 0;   // no device pool known: one graph
     const bool capped = max_pairs > 0 && (fit < 0 || fit > max_pairs);
@@ -276,7 +302,7 @@ std::size_t device_bsh_tile(World& world, DeviceFunctions& Vpsi) {
     const double node_bytes = 8.0 * 8 * k * k * k;   // (2k)^3 doubles
     // the trees of an orbital are distributed over the processes like the orbitals
     const double local_bytes_per_orbital = bsh_vpsi_trees * (local_nodes / N) * node_bytes;
-    const double share = exchange_pool_share(world);
+    const double share = bsh_pool_share(world);
     const double fit = items_that_fit(world, local_bytes_per_orbital, share * local_pool);
     if (fit < 0) return 0;   // no device pool known: one graph
     double min_pool = local_pool;
@@ -319,7 +345,7 @@ std::size_t device_vpsi_tile(World& world, DeviceFunctions& psi, double min_node
     const double node_bytes = 8.0 * 8 * k * k * k;   // (2k)^3 doubles
     // the trees of an orbital are distributed over the processes like the orbitals
     const double local_bytes_per_orbital = vpsi_psi_trees * (local_nodes / N) * node_bytes;
-    const double share = exchange_pool_share(world);
+    const double share = bsh_pool_share(world);
     const double fit = items_that_fit(world, local_bytes_per_orbital, share * local_pool);
     if (fit < 0) return 0;   // no device pool known: one graph
     double min_pool = local_pool;
