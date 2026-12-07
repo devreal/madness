@@ -108,8 +108,16 @@ static constexpr double exchange_pool_share_multi = 0.3;
 /// (water47 HF at k=6, four A100s: 15-17 tiles of ~1700 pairs take 23-28 s per exchange, 30-60
 /// tiles of 460-920 pairs 12-16 s). Rechecked after the view-lookup fix (same case, s per
 /// exchange): 231 pairs 14.6, 462 12.2, 693 12.6, 924 13.3, 1734 20.2.
+/// Since the products take their factors by index (multiply_indexed), the tiles hold much less
+/// and smaller ones are faster (water20 HF, one A100, k=6 exchange / all 12 exchanges / run, none
+/// evicting): 1000 pairs 25.3 / 363 / 646 s, 500 17.1 / 279 / 560 s, 250 14.0 / 232 / 511 s,
+/// 175 13.7 / 226 / 505 s, 125 14.7 / 241 / 521 s. That was the host's sparsity bookkeeping
+/// (lists of ranges, so per-function loops over a node cost functions x ranges); with one state
+/// byte per function the tile size barely matters (same case, k=6 exchange / all 12 / run):
+/// 1000 pairs 8.1 / 134 / 372 s, 500 7.7 / 132 / 367 s, 300 8.1 / 132 / 365 s, 175 9.1 / 148 /
+/// 381 s. Not rechecked on several GPUs.
 /// MRA_TTG_EXCHANGE_MAX_PAIRS overrides it (0: no limit).
-static constexpr std::size_t exchange_max_pairs_default = 500;
+static constexpr std::size_t exchange_max_pairs_default = 300;
 
 static double exchange_max_pairs() {
     if (const char* s = std::getenv("MRA_TTG_EXCHANGE_MAX_PAIRS"); s != nullptr && *s != '\0')
