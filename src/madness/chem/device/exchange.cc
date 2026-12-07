@@ -115,9 +115,14 @@ static constexpr double exchange_pool_share_multi = 0.3;
 /// (lists of ranges, so per-function loops over a node cost functions x ranges); with one state
 /// byte per function the tile size barely matters (same case, k=6 exchange / all 12 / run):
 /// 1000 pairs 8.1 / 134 / 372 s, 500 7.7 / 132 / 367 s, 300 8.1 / 132 / 365 s, 175 9.1 / 148 /
-/// 381 s. Not rechecked on several GPUs.
+/// 381 s. Those runs were a Debug build (host code unoptimized). Optimized, and with the
+/// device manager no longer doing per-function work of the convolution chunks and the norm
+/// kernels launching only for non-zero functions, larger tiles are faster (same case,
+/// RelWithDebInfo, k=6 exchange / run): 300 pairs (17 tiles) ~3.0 / 177 s, 1000 (6) 2.3 / 164 s,
+/// no limit (2 tiles at k=6; the memory estimate gives 14 at k=8) 2.15 / 159 s. So by default
+/// only the memory estimate limits the tile. Not rechecked on water47 or several GPUs.
 /// MRA_TTG_EXCHANGE_MAX_PAIRS overrides it (0: no limit).
-static constexpr std::size_t exchange_max_pairs_default = 300;
+static constexpr std::size_t exchange_max_pairs_default = 0;
 
 static double exchange_max_pairs() {
     if (const char* s = std::getenv("MRA_TTG_EXCHANGE_MAX_PAIRS"); s != nullptr && *s != '\0')
