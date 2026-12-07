@@ -54,15 +54,24 @@ TTPtr make_compress_from_ns(const DeviceFunctionSet& fns, mra::size_type K,
 
 TTPtr make_nonstandard(const DeviceFunctionSet& fns, mra::size_type K,
                        const mra::FunctionData<double, 3>& functiondata, NodeEdge in, NodeEdge out,
-                       const std::string& name) {
+                       const std::string& name, std::optional<VectorEdge> norms) {
     // two levels per task (MRA_TTG_NONSTANDARD_LEVELS=2) where a key and its children are
     // on the same process and device
     if (mra::get_nonstandard_levels() == 2) {
+        MADNESS_CHECK_THROW(!norms, "make_nonstandard: no norms with two levels per task");
         return mra::make_nonstandard_2level<double, 3>(fns, K, functiondata, std::move(in), std::move(out), name,
                                                         device_procmap(fns), device_devicemap(fns));
     }
     return mra::make_nonstandard(fns, K, functiondata, std::move(in), std::move(out), name, device_procmap(fns),
-                                 device_devicemap(fns));
+                                 device_devicemap(fns), std::move(norms));
+}
+
+bool nonstandard_norms_enabled() {
+    static const bool env = [] {
+        const char* v = std::getenv("MRA_TTG_CONV_FUSED_NORMS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return env && mra::batching_enabled() && mra::get_nonstandard_levels() == 1;
 }
 
 } // namespace device_ops

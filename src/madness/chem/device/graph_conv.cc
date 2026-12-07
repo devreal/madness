@@ -58,11 +58,14 @@ DeviceGraph::Functions add_convolution(DeviceGraph::Impl& impl, std::shared_ptr<
     impl.operators.push_back(fns_holder);
     impl.operators.push_back(dop);
     NodeEdge ns_e, conv_e, out_e;
-    // non-standard form for the convolution, compressed (and truncated) result, each in a single pass
-    g.add(device_ops::make_nonstandard(fns, g.K, g.functiondata, impl.get(in).compressed, ns_e, "nonstandard"));
+    // non-standard form for the convolution, compressed (and truncated) result, each in a single pass;
+    // the norms of the non-standard nodes, which the convolution screens with, computed with them
+    std::optional<VectorEdge> ns_norms;
+    if (device_ops::nonstandard_norms_enabled()) ns_norms.emplace();
+    g.add(device_ops::make_nonstandard(fns, g.K, g.functiondata, impl.get(in).compressed, ns_e, "nonstandard", ns_norms));
     g.add(device_ops::make_convolution(fns, g.K, ns_e, conv_e, *dop, T(FunctionDefaults<3>::get_thresh()),
                                        FunctionDefaults<3>::get_truncate_mode(), FunctionDefaults<3>::get_cell_min_width(),
-                                       "convolution", std::move(screen), compact));
+                                       "convolution", std::move(screen), compact, ns_norms));
     add_compress_from_ns(g.tts, fns, g.K, g.functiondata, conv_e, out_e, tol, "recompress_convolution");
     return impl.add_functions(out_e, layout);
 }

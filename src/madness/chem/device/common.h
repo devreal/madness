@@ -463,9 +463,14 @@ TTPtr make_compress_from_ns(const DeviceFunctionSet& fns, mra::size_type K,
                             const mra::FunctionData<double, 3>& functiondata, NodeEdge& in, NodeEdge& out,
                             const std::string& name, bool enable_truncate = false, double thresh = 0.0,
                             int truncate_mode = 0, double cell_min_width = 0.0);
+/// with norms, also the norms of the functions of every non-standard node, computed with it
+/// (see nonstandard_norms_enabled; for make_convolution's norms_in)
 TTPtr make_nonstandard(const DeviceFunctionSet& fns, mra::size_type K,
                        const mra::FunctionData<double, 3>& functiondata, NodeEdge in, NodeEdge out,
-                       const std::string& name);
+                       const std::string& name, std::optional<VectorEdge> norms = std::nullopt);
+/// whether make_nonstandard computes the norms of its nodes for the convolution: batched, one
+/// level per task; MRA_TTG_CONV_FUSED_NORMS=0 leaves them to the convolution's own task
+bool nonstandard_norms_enabled();
 TTPtr make_truncate(const DeviceFunctionSet& fns, mra::size_type K, double thresh, int truncate_mode,
                     double cell_min_width, NodeEdge& in, NodeEdge& out, const std::string& name);
 /// forward: pass a node of one operand on unchanged where the other has none (see mra::make_gaxpy)
@@ -493,7 +498,7 @@ TTPtr make_transform(const DeviceFunctionSet& fns_in, const DeviceFunctionSet& f
 TTPtr make_convolution(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NodeEdge out,
                        const mra::GaussianConvolutionOperator<double, 3>& op, double thresh, int truncate_mode,
                        double cell_min_width, const std::string& name, DeviceConvolutionScreen screen = {},
-                       bool compact = false);
+                       bool compact = false, std::optional<VectorEdge> norms_in = std::nullopt);
 /// the destination screens' contribution counts of this process since the last call, reset:
 /// (contributions that passed the operator test, those of them the screen dropped)
 std::pair<std::uint64_t, std::uint64_t> convolution_screen_stats();
