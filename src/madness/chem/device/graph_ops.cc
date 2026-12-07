@@ -166,7 +166,8 @@ DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double to
                             "DeviceGraph::multiply: invalid norm tree handle");
         MADNESS_CHECK_THROW(sel->cols.size() == size, "DeviceGraph::multiply: a selection of another size");
         if (fl->num_groups() != 1) return std::nullopt;
-        const auto& nt = pimpl->norm_trees[sel->tree.id];
+        auto& nt = pimpl->norm_trees[sel->tree.id];
+        nt.present_used = true;
         std::vector<mra::size_type> cols;
         for (long c : sel->cols) {
             MADNESS_CHECK_THROW(c >= 0 && std::size_t(c) < sel->tree.size, "DeviceGraph::multiply: selected function out of range");
@@ -184,6 +185,58 @@ DeviceGraph::Functions DeviceGraph::multiply(Functions a, Functions b, double to
                                               g.K, a_e, pimpl->get(b).compressed, prod_e,
                                               name, device_procmap(layout), device_devicemap(layout), screening,
                                               dn_a, dn_b));
+    add_compress(g.tts, fns, g.K, g.functiondata, prod_e, comp_e, tol, name + "-compress");
+    return pimpl->add_functions(comp_e, layout);
+}
+
+DeviceGraph::Functions DeviceGraph::multiply_indexed(Functions a, const std::vector<long>& ia, Functions b,
+                                                     const std::vector<long>& ib, double tol, const std::string& name,
+                                                     double screen_tol, std::optional<NormTree> a_tree,
+                                                     std::optional<NormTree> b_tree, std::optional<Matrix> after) {
+    using T = double;
+    MADNESS_CHECK_THROW(ia.size() == ib.size() && !ia.empty(), "DeviceGraph::multiply_indexed: maps of different sizes");
+    const DeviceLayout a_layout = pimpl->get(a).layout, b_layout = pimpl->get(b).layout;
+    MADNESS_CHECK_THROW(a_layout->num_groups() == 1 && b_layout->num_groups() == 1,
+                        "DeviceGraph::multiply_indexed: a and b must be in one group");
+    auto maps = std::make_shared<mra::MultiplyIndexMaps>();
+    for (std::size_t p = 0; p < ia.size(); ++p) {
+        MADNESS_CHECK_THROW(ia[p] >= 0 && std::size_t(ia[p]) < a.size && ib[p] >= 0 && std::size_t(ib[p]) < b.size,
+                            "DeviceGraph::multiply_indexed: index out of range");
+        maps->ia.push_back(mra::size_type(ia[p]));
+        maps->ib.push_back(mra::size_type(ib[p]));
+    }
+    auto& g = pimpl->g;
+    const DeviceLayout layout = one_group(ia.size());
+    auto fns = make_mrattg_functionset(layout);
+    static const bool screen_enabled = [] {
+        const char* e = std::getenv("MRA_TTG_MULTIPLY_SCREEN");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    mra::MultiplyScreening<T> screening;
+    std::optional<NormTreeEdge> dn_a, dn_b;
+    if (screen_tol > 0.0 && screen_enabled) {
+        screening.thresh = screen_tol * MUL_SCREENING_SAFETY;
+        screening.truncate_mode = FunctionDefaults<3>::get_truncate_mode();
+        screening.cell_min_width = FunctionDefaults<3>::get_cell_min_width();
+        auto tree = [&](const std::optional<NormTree>& t, std::size_t size) -> std::optional<NormTreeEdge> {
+            if (!t) return std::nullopt;
+            MADNESS_CHECK_THROW(t->id >= 0 && t->id < int(pimpl->norm_trees.size()) && t->size == size,
+                                "DeviceGraph::multiply_indexed: a norm tree of another set");
+            return pimpl->norm_trees[t->id].tree;
+        };
+        dn_a = tree(a_tree, a.size);
+        dn_b = tree(b_tree, b.size);
+    }
+    std::optional<MatrixEdge> gate;
+    if (after) gate = pimpl->matrix(*after);
+    RecEdge prod_e;
+    NodeEdge comp_e;
+    g.add(mra::make_multiply_compressed_indexed<T, 3>(pimpl->domain(), make_mrattg_functionset(a_layout),
+                                                      make_mrattg_functionset(b_layout), fns, g.functiondata, g.K,
+                                                      pimpl->get(a).compressed, pimpl->get(b).compressed, prod_e,
+                                                      std::shared_ptr<const mra::MultiplyIndexMaps>(maps), name,
+                                                      device_procmap(layout), device_devicemap(layout), screening,
+                                                      dn_a, dn_b, gate));
     add_compress(g.tts, fns, g.K, g.functiondata, prod_e, comp_e, tol, name + "-compress");
     return pimpl->add_functions(comp_e, layout);
 }

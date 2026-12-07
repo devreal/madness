@@ -159,6 +159,17 @@ namespace madness {
         Functions multiply(Functions a, Functions b, double tol, const std::string& name = "multiply",
                            double screen_tol = 0.0, const NormSelection* a_norms = nullptr,
                            const NormSelection* b_norms = nullptr);
+        /// out_p = a_{ia[p]} b_{ib[p]} for p < ia.size(): products of functions taken from a and b
+        /// by index, without forming those selections (mra::make_multiply_compressed_indexed: each
+        /// function is read in place, and unfiltered and passed down once per node however many
+        /// products use it); a and b in one group, the result in one group of ia.size(). tol and
+        /// screen_tol as for multiply; the screening uses the norm trees a_tree and b_tree of a
+        /// and b (computed for this multiply if not given). With after, the products start once
+        /// that matrix is decided (the nodes of a and b wait in the graph until then).
+        Functions multiply_indexed(Functions a, const std::vector<long>& ia, Functions b, const std::vector<long>& ib,
+                                   double tol, const std::string& name, double screen_tol,
+                                   std::optional<NormTree> a_tree = {}, std::optional<NormTree> b_tree = {},
+                                   std::optional<Matrix> after = {});
         /// op(in_i) for one convolution operator (e.g., Coulomb), compressed and truncated with
         /// tol unless tol == 0. With a cache, the MRA-TTG operator made for op is kept there and
         /// reused, with every level of 1D matrices it generated, while op stays the same. With a

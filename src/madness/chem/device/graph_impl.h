@@ -79,13 +79,21 @@ struct DeviceGraph::Impl {
     std::vector<std::unique_ptr<Res>> results;
 
     std::vector<MatrixEdge> matrices;
-    /// the norm trees (norm_tree) and which functions have a node at each key
+    /// the norm trees (norm_tree) and which functions have a node at each key (present, sent
+    /// only if a selection uses it); their tasks are made by execute() (build_norm_trees), once
+    /// it is known whether present is used
     struct NormTreeEdges {
+        NodeEdge in;
         NormTreeEdge tree;
         PresentEdge present;
+        std::optional<VectorEdge> norms;
         DeviceLayout layout;
+        bool present_used = false;
+        bool built = false;
     };
     std::vector<NormTreeEdges> norm_trees;
+    /// makes the tasks of the norm trees not made yet (graph_reduce.cc)
+    void build_norm_trees();
     std::deque<vecfuncT> keepalive;   // host functions loaded into the graph; a deque, as loaders refer to its elements
     /// host functions stored from the graph, and where execute() hands them; a deque, as stores refer to its elements
     std::deque<vecfuncT> host_out;

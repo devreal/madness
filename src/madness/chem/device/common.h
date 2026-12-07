@@ -475,7 +475,8 @@ TTPtr make_norm(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, Vec
 /// the norm tree of the functions on `in` with which functions have a node at each key, and their
 /// norms at the root on `norms` (mra::make_norm_tree)
 std::vector<TTPtr> make_norm_tree(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NormTreeEdge tree,
-                                  PresentEdge present, std::optional<VectorEdge> norms, const std::string& name);
+                                  std::optional<PresentEdge> present, std::optional<VectorEdge> norms,
+                                  const std::string& name);
 /// the norm tree of the selection out_p = in_{cols[p]} of a set from the set's (mra::make_norm_tree_select),
 /// on the process map of fns_out
 TTPtr make_norm_tree_select(const DeviceFunctionSet& fns_out, std::vector<mra::size_type> cols, NormTreeEdge tree,

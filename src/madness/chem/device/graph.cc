@@ -145,6 +145,7 @@ DeviceGraph::Matrix DeviceGraph::decide(Matrix m, Decision f) {
 }
 
 void DeviceGraph::execute() {
+    pimpl->build_norm_trees();
     pimpl->g.execute();
     for (auto* v : pimpl->stored) check_device_tree(*v, "DeviceGraph::store");
     for (auto* v : pimpl->kept) check_device_tree(*v, "DeviceGraph::feed(keep)");

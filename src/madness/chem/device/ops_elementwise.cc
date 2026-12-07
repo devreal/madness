@@ -54,7 +54,8 @@ TTPtr make_norm(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, Vec
 }
 
 std::vector<TTPtr> make_norm_tree(const DeviceFunctionSet& fns, mra::size_type K, NodeEdge in, NormTreeEdge tree,
-                                  PresentEdge present, std::optional<VectorEdge> norms, const std::string& name) {
+                                  std::optional<PresentEdge> present, std::optional<VectorEdge> norms,
+                                  const std::string& name) {
     return mra::make_norm_tree<double, 3>(fns, K, in, tree, name, device_procmap(fns), device_devicemap(fns), present,
                                           norms);
 }

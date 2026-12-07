@@ -154,12 +154,26 @@ DeviceGraph::NormTree DeviceGraph::norm_tree(Functions a, Result* norms) {
         g.add(make_group_vector_sink(*r.vector, r.value, layout, "norm_sink"));
         *norms = Result{int(pimpl->results.size()) - 1};
     }
-    pimpl->norm_trees.push_back({NormTreeEdge("norm_tree"), PresentEdge("norm_tree-present"), layout});
-    const auto& nt = pimpl->norm_trees.back();
-    for (auto& tt : device_ops::make_norm_tree(make_mrattg_functionset(layout), g.K, pimpl->get(a).compressed,
-                                               nt.tree, nt.present, norms_e, "norm_tree"))
-        g.add(std::move(tt));
+    Impl::NormTreeEdges nt;
+    nt.in = pimpl->get(a).compressed;
+    nt.tree = NormTreeEdge("norm_tree");
+    nt.present = PresentEdge("norm_tree-present");
+    nt.norms = norms_e;
+    nt.layout = layout;
+    pimpl->norm_trees.push_back(std::move(nt));
     return NormTree{int(pimpl->norm_trees.size()) - 1, a.size};
+}
+
+void DeviceGraph::Impl::build_norm_trees() {
+    for (auto& nt : norm_trees) {
+        if (nt.built) continue;
+        nt.built = true;
+        std::optional<PresentEdge> present;
+        if (nt.present_used) present = nt.present;
+        for (auto& tt : device_ops::make_norm_tree(make_mrattg_functionset(nt.layout), g.K, nt.in, nt.tree, present,
+                                                   nt.norms, "norm_tree"))
+            g.add(std::move(tt));
+    }
 }
 
 DeviceGraph::Result DeviceGraph::kinetic_matrix(Functions psi) {
