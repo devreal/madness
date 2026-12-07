@@ -54,6 +54,12 @@ namespace madness {
 /// A Fock matrix that couples orbitals of different groups (localized orbitals) cannot be applied
 /// per group in the tiles: then Vpsi' = -2 Vpsi + 2 psi fockp is formed first for all orbitals, by
 /// a transform across the groups, into Vpsi (which is consumed anyway), and the tiles select it.
+/// the BSH tiles per graph by default (see device_bsh_residual; MRA_TTG_BSH_OVERLAP overrides it,
+/// 1: one graph per tile). water20 HF at k=8, one A100, 6 tiles (s for the two k=8 BSH steps):
+/// one graph per tile 7.8-10.5 / 11.9-12.4, 3 per graph 8.0 / 11.7, all 6 in one 7.3 / 11.1 (the
+/// GPU 79% busy instead of 72%, the convolution kernels 8.5 s of 11.7), none evicting.
+static constexpr long bsh_overlap_tiles = 8;
+
 DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFunctions& Vpsi,
                                     const Tensor<double>& fockp, const tensorT& eps,
                                     const CalculationParameters& param, std::vector<double>& rnorm,
@@ -98,6 +104,64 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
     const bool spread = device_spread_tiles();
     DeviceFunctions r;
     rnorm.assign(N, 0.0);
+
+    // Tiles per graph (MRA_TTG_BSH_OVERLAP, default bsh_overlap_tiles), with the orbitals in one
+    // group: within a graph, tile t selects its part of Vpsi once tile t-2 is complete and forms
+    // Vpsi'_t (the Fock transform of psi, then the convolution) once tile t-1 is complete. So the
+    // next tile's selection runs during a tile's convolution, its convolution starts as soon as
+    // the previous one is done, and the graph boundaries between the tiles go away; only one
+    // convolution is in flight, and only one more tile's part of Vpsi is held.
+    const long per_graph = std::max(1L, [] {
+        const char* v = std::getenv("MRA_TTG_BSH_OVERLAP");
+        return v ? std::atol(v) : bsh_overlap_tiles;
+    }());
+    if (nb == 1 && ntiles > 1 && per_graph > 1) {
+        for (long t0 = 0; t0 < ntiles; t0 += per_graph) {
+            const long t1 = std::min(ntiles, t0 + per_graph);
+            DeviceGraph g(world, "bsh_residual");
+            auto p = g.feed(psi, true);
+            auto v = g.feed(Vpsi, t1 < ntiles);   // consumed by the last graph
+            std::vector<DeviceTile> tiles;
+            std::vector<DeviceGraph::Result> done;   // the norms of the residual of each tile so far
+            std::vector<std::pair<DeviceGraph::Functions, std::function<int(int)>>> parts;
+            // U applied to f, once the tile `lag` tiles before this one is complete
+            const auto after = [&](DeviceGraph::Functions f, const Tensor<double>& U, long lag, const char* name) {
+                const long i = long(done.size()) - lag;
+                if (i < 0) return g.transform(f, U, 0.0, name);
+                auto m = g.decide(done[i], [U](const Tensor<double>&) { return U; });
+                return g.transform(f, m, std::size_t(U.dim(1)), 0.0);
+            };
+            for (long t = t0; t < t1; ++t) {
+                tiles.push_back(device_tile(L, ntiles, t, spread));
+                const DeviceTile& T = tiles.back();
+                const long nt = long(T.orb[0].size());
+                Tensor<double> F(N, nt);
+                std::vector<poperatorT> tops;
+                for (long j = 0; j < nt; ++j) {
+                    for (long i = 0; i < N; ++i) F(i, j) = 2.0 * fockp(i, T.orb[0][j]);
+                    tops.push_back(ops[T.orb[0][j]]);
+                }
+                // Vpsi'_t = -2 Vpsi_t + 2 psi fockp(:, t), or Vpsi_t when Vpsi already holds it
+                auto vt = after(v, T.select[0], coupled ? 1 : 2, "Vpsi_tile");
+                auto vp = coupled ? vt : g.gaxpy(-2.0, vt, 1.0, after(p, F, 1, "fock_psi"), 0.0);
+                auto conv = g.convolution(tops, vp, thresh, cache);
+                // -r = new psi - psi (see below)
+                auto rt = g.gaxpy(1.0, conv, -1.0, g.transform(p, T.select[0], 0.0, "psi_tile"), 0.0);
+                done.push_back(g.norms(rt));
+                parts.emplace_back(g.transform(rt, T.place, L, 0.0, "place_r"), [](int b) { return b; });
+            }
+            if (r.size() != 0) parts.emplace_back(g.feed(r, false), [](int b) { return b; });
+            g.store(g.sum_into(parts, L, "r"), r);
+            g.execute();
+            for (std::size_t k = 0; k < tiles.size(); ++k) {
+                const Tensor<double> n = g.get(done[k]);
+                for (long j = 0; j < long(tiles[k].orb[0].size()); ++j) rnorm[tiles[k].orb[0][j]] = n(tiles[k].index(0, j));
+            }
+        }
+        check_device_tree(r, "device_bsh_residual");
+        return r;
+    }
+
     for (long t = 0; t < ntiles; ++t) {
         const bool last = (t == ntiles - 1);
         const DeviceTile T = device_tile(L, ntiles, t, spread);
