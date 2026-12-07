@@ -33,6 +33,7 @@
 /// \brief The device-resident BSH residual (see bsh.cc for SCF::apply_bsh_mrattg).
 
 #include <algorithm>
+#include <optional>
 #include "common.h"
 
 namespace madness {
@@ -106,11 +107,11 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
     rnorm.assign(N, 0.0);
 
     // Tiles per graph (MRA_TTG_BSH_OVERLAP, default bsh_overlap_tiles), with the orbitals in one
-    // group: within a graph, tile t selects its part of Vpsi once tile t-2 is complete and forms
-    // Vpsi'_t (the Fock transform of psi, then the convolution) once tile t-1 is complete. So the
-    // next tile's selection runs during a tile's convolution, its convolution starts as soon as
-    // the previous one is done, and the graph boundaries between the tiles go away; only one
-    // convolution is in flight, and only one more tile's part of Vpsi is held.
+    // group: within a graph, tile t forms Vpsi'_t (the Fock transform of psi, then the convolution)
+    // once tile t-1 is complete. So the convolutions run back to back, without graph boundaries
+    // between the tiles, and only one is in flight. The tile's functions are taken from Vpsi and
+    // psi, and its residual placed into r, by index (DeviceGraph::gaxpy_indexed) instead of by
+    // transforms with 0/1 matrices.
     const long per_graph = std::max(1L, [] {
         const char* v = std::getenv("MRA_TTG_BSH_OVERLAP");
         return v ? std::atol(v) : bsh_overlap_tiles;
@@ -123,7 +124,6 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
             auto v = g.feed(Vpsi, t1 < ntiles);   // consumed by the last graph
             std::vector<DeviceTile> tiles;
             std::vector<DeviceGraph::Result> done;   // the norms of the residual of each tile so far
-            std::vector<std::pair<DeviceGraph::Functions, std::function<int(int)>>> parts;
             // U applied to f, once the tile `lag` tiles before this one is complete
             const auto after = [&](DeviceGraph::Functions f, const Tensor<double>& U, long lag, const char* name) {
                 const long i = long(done.size()) - lag;
@@ -131,27 +131,48 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
                 auto m = g.decide(done[i], [U](const Tensor<double>&) { return U; });
                 return g.transform(f, m, std::size_t(U.dim(1)), 0.0);
             };
+            // the tiles' residuals placed into the N functions and summed, with r of the graphs so far
+            std::optional<DeviceGraph::Functions> acc;
+            if (r.size() != 0) acc = g.feed(r, false);
+            std::optional<std::pair<DeviceGraph::Functions, std::vector<long>>> first;   // a tile not placed yet
             for (long t = t0; t < t1; ++t) {
                 tiles.push_back(device_tile(L, ntiles, t, spread));
                 const DeviceTile& T = tiles.back();
-                const long nt = long(T.orb[0].size());
+                const std::vector<long>& orb = T.orb[0];   // tile function j is orbital orb[j]
+                const long nt = long(orb.size());
                 Tensor<double> F(N, nt);
                 std::vector<poperatorT> tops;
+                std::vector<long> id(nt), place(N, -1);
                 for (long j = 0; j < nt; ++j) {
-                    for (long i = 0; i < N; ++i) F(i, j) = 2.0 * fockp(i, T.orb[0][j]);
-                    tops.push_back(ops[T.orb[0][j]]);
+                    for (long i = 0; i < N; ++i) F(i, j) = 2.0 * fockp(i, orb[j]);
+                    tops.push_back(ops[orb[j]]);
+                    id[j] = j;
+                    place[orb[j]] = j;
                 }
                 // Vpsi'_t = -2 Vpsi_t + 2 psi fockp(:, t), or Vpsi_t when Vpsi already holds it
-                auto vt = after(v, T.select[0], coupled ? 1 : 2, "Vpsi_tile");
-                auto vp = coupled ? vt : g.gaxpy(-2.0, vt, 1.0, after(p, F, 1, "fock_psi"), 0.0);
+                auto vp = coupled ? after(v, T.select[0], 1, "Vpsi_tile")
+                                  : g.gaxpy_indexed(-2.0, v, orb, 1.0, after(p, F, 1, "fock_psi"), id, "Vpsi_tile");
                 auto conv = g.convolution(tops, vp, thresh, cache);
                 // -r = new psi - psi (see below)
-                auto rt = g.gaxpy(1.0, conv, -1.0, g.transform(p, T.select[0], 0.0, "psi_tile"), 0.0);
+                auto rt = g.gaxpy_indexed(1.0, conv, id, -1.0, p, orb, "residual");
                 done.push_back(g.norms(rt));
-                parts.emplace_back(g.transform(rt, T.place, L, 0.0, "place_r"), [](int b) { return b; });
+                if (acc) {
+                    std::vector<long> all(N);
+                    for (long i = 0; i < N; ++i) all[i] = i;
+                    acc = g.gaxpy_indexed(1.0, *acc, all, 1.0, rt, place, "place_r");
+                } else if (first) {
+                    acc = g.gaxpy_indexed(1.0, first->first, first->second, 1.0, rt, place, "place_r");
+                    first.reset();
+                } else {
+                    first.emplace(rt, place);
+                }
             }
-            if (r.size() != 0) parts.emplace_back(g.feed(r, false), [](int b) { return b; });
-            g.store(g.sum_into(parts, L, "r"), r);
+            if (first) {   // a single tile and no r so far (not reached: the first graph has two or more)
+                std::vector<std::pair<DeviceGraph::Functions, std::function<int(int)>>> parts;
+                parts.emplace_back(g.transform(first->first, tiles.back().place, L, 0.0, "place_r"), [](int b) { return b; });
+                acc = g.sum_into(parts, L, "r");
+            }
+            g.store(*acc, r);
             g.execute();
             for (std::size_t k = 0; k < tiles.size(); ++k) {
                 const Tensor<double> n = g.get(done[k]);

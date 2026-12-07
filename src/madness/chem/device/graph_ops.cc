@@ -68,6 +68,29 @@ DeviceGraph::Functions DeviceGraph::gaxpy(double a, Functions x, double b, Funct
     return pimpl->add_functions(trunc_e, layout);
 }
 
+DeviceGraph::Functions DeviceGraph::gaxpy_indexed(double a, Functions x, const std::vector<long>& ix, double b,
+                                                  Functions y, const std::vector<long>& iy, const std::string& name) {
+    MADNESS_CHECK_THROW(ix.size() == iy.size() && !ix.empty(), "DeviceGraph::gaxpy_indexed: maps of different sizes");
+    const DeviceLayout x_layout = pimpl->get(x).layout, y_layout = pimpl->get(y).layout;
+    MADNESS_CHECK_THROW(x_layout->num_groups() == 1 && y_layout->num_groups() == 1,
+                        "DeviceGraph::gaxpy_indexed: x and y must be in one group");
+    auto maps = std::make_shared<mra::GaxpyIndexMaps>();
+    for (std::size_t j = 0; j < ix.size(); ++j) {
+        MADNESS_CHECK_THROW(ix[j] < long(x.size) && iy[j] < long(y.size), "DeviceGraph::gaxpy_indexed: index out of range");
+        maps->ia.push_back(std::int32_t(ix[j] < 0 ? -1 : ix[j]));
+        maps->ib.push_back(std::int32_t(iy[j] < 0 ? -1 : iy[j]));
+    }
+    auto& g = pimpl->g;
+    const DeviceLayout layout = one_group(ix.size());
+    auto fns = make_mrattg_functionset(layout);
+    NodeEdge out_e;
+    g.add(mra::make_gaxpy_indexed<double, 3>(a, b, make_mrattg_functionset(x_layout), make_mrattg_functionset(y_layout),
+                                             fns, std::shared_ptr<const mra::GaxpyIndexMaps>(maps), g.K,
+                                             pimpl->get(x).compressed, pimpl->get(y).compressed, out_e, name.c_str(),
+                                             device_procmap(layout), device_devicemap(layout)));
+    return pimpl->add_functions(out_e, layout);
+}
+
 DeviceGraph::Functions DeviceGraph::combine(const std::vector<double>& c, const std::vector<Functions>& f) {
     MADNESS_CHECK_THROW(f.size() >= 2 && c.size() == f.size(), "DeviceGraph::combine: two or more sets, a coefficient each");
     auto& g = pimpl->g;

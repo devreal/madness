@@ -188,6 +188,15 @@ namespace madness {
                               DeviceOperatorCache* cache = nullptr);
         /// a x_i + b y_i, truncated with tol unless tol == 0
         Functions gaxpy(double a, Functions x, double b, Functions y, double tol);
+        /// out_j = a x_{ix[j]} + b y_{iy[j]} for j < ix.size() (== iy.size()), a negative index
+        /// leaving that term out: operands taken from x and y by index, without forming the
+        /// selections (mra::make_gaxpy_indexed), e.g., a selection of x added to y, or y placed into
+        /// x. Every function of x or every function of y must be taken by some output; x, y and the
+        /// result are in one group each. Not truncated. An operand whose map is the identity, with
+        /// scalar 1, has its nodes passed on where the other has none, so it must not be fed with
+        /// keep (see mra::FunctionVector).
+        Functions gaxpy_indexed(double a, Functions x, const std::vector<long>& ix, double b, Functions y,
+                                const std::vector<long>& iy, const std::string& name = "gaxpy_indexed");
         /// sum_k c[k] f[k]_i for two or more sets f[k] of the same size, not truncated. Every node of the
         /// result is new, so the sets may be fed with keep (see mra::FunctionVector).
         Functions combine(const std::vector<double>& c, const std::vector<Functions>& f);
