@@ -58,9 +58,8 @@ TTPtr make_nonstandard(const DeviceFunctionSet& fns, mra::size_type K,
     // two levels per task (MRA_TTG_NONSTANDARD_LEVELS=2) where a key and its children are
     // on the same process and device
     if (mra::get_nonstandard_levels() == 2) {
-        MADNESS_CHECK_THROW(!norms, "make_nonstandard: no norms with two levels per task");
         return mra::make_nonstandard_2level<double, 3>(fns, K, functiondata, std::move(in), std::move(out), name,
-                                                        device_procmap(fns), device_devicemap(fns));
+                                                        device_procmap(fns), device_devicemap(fns), std::move(norms));
     }
     return mra::make_nonstandard(fns, K, functiondata, std::move(in), std::move(out), name, device_procmap(fns),
                                  device_devicemap(fns), std::move(norms));
@@ -71,7 +70,7 @@ bool nonstandard_norms_enabled() {
         const char* v = std::getenv("MRA_TTG_CONV_FUSED_NORMS");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    return env && mra::batching_enabled() && mra::get_nonstandard_levels() == 1;
+    return env && mra::batching_enabled();
 }
 
 } // namespace device_ops

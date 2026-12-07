@@ -468,8 +468,8 @@ TTPtr make_compress_from_ns(const DeviceFunctionSet& fns, mra::size_type K,
 TTPtr make_nonstandard(const DeviceFunctionSet& fns, mra::size_type K,
                        const mra::FunctionData<double, 3>& functiondata, NodeEdge in, NodeEdge out,
                        const std::string& name, std::optional<VectorEdge> norms = std::nullopt);
-/// whether make_nonstandard computes the norms of its nodes for the convolution: batched, one
-/// level per task; MRA_TTG_CONV_FUSED_NORMS=0 leaves them to the convolution's own task
+/// whether make_nonstandard computes the norms of its nodes for the convolution (batched);
+/// MRA_TTG_CONV_FUSED_NORMS=0 leaves them to the convolution's own task
 bool nonstandard_norms_enabled();
 TTPtr make_truncate(const DeviceFunctionSet& fns, mra::size_type K, double thresh, int truncate_mode,
                     double cell_min_width, NodeEdge& in, NodeEdge& out, const std::string& name);
