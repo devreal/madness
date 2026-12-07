@@ -69,7 +69,8 @@ DeviceGraph::Functions DeviceGraph::gaxpy(double a, Functions x, double b, Funct
 }
 
 DeviceGraph::Functions DeviceGraph::gaxpy_indexed(double a, Functions x, const std::vector<long>& ix, double b,
-                                                  Functions y, const std::vector<long>& iy, const std::string& name) {
+                                                  Functions y, const std::vector<long>& iy, const std::string& name,
+                                                  Result* norms) {
     MADNESS_CHECK_THROW(ix.size() == iy.size() && !ix.empty(), "DeviceGraph::gaxpy_indexed: maps of different sizes");
     const DeviceLayout x_layout = pimpl->get(x).layout, y_layout = pimpl->get(y).layout;
     MADNESS_CHECK_THROW(x_layout->num_groups() == 1 && y_layout->num_groups() == 1,
@@ -83,12 +84,33 @@ DeviceGraph::Functions DeviceGraph::gaxpy_indexed(double a, Functions x, const s
     auto& g = pimpl->g;
     const DeviceLayout layout = one_group(ix.size());
     auto fns = make_mrattg_functionset(layout);
+    static const bool fuse_env = [] {
+        const char* v = std::getenv("MRA_TTG_GAXPY_FUSED_NORMS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    // the squared norms of the result's nodes from the gaxpy kernel, summed up the tree
+    const bool fuse = norms != nullptr && fuse_env && mra::detail::results_via_slot();
+    std::optional<ttg::Edge<mra::Key<3>, std::vector<double>>> normsq_e;
+    if (fuse) normsq_e.emplace(name + "-normsq");
     NodeEdge out_e;
     g.add(mra::make_gaxpy_indexed<double, 3>(a, b, make_mrattg_functionset(x_layout), make_mrattg_functionset(y_layout),
                                              fns, std::shared_ptr<const mra::GaxpyIndexMaps>(maps), g.K,
                                              pimpl->get(x).compressed, pimpl->get(y).compressed, out_e, name.c_str(),
-                                             device_procmap(layout), device_devicemap(layout)));
-    return pimpl->add_functions(out_e, layout);
+                                             device_procmap(layout), device_devicemap(layout), true, normsq_e));
+    Functions out = pimpl->add_functions(out_e, layout);
+    if (norms != nullptr) {
+        if (fuse) {
+            Impl::Res& r = pimpl->add_result(long(ix.size()), 0);
+            r.vector.emplace();
+            r.layout = layout;
+            g.add(mra::make_norm_reduce<double, 3>(fns, *normsq_e, *r.vector, name + "-norm", device_procmap(layout)));
+            g.add(make_group_vector_sink(*r.vector, r.value, layout, "norm_sink"));
+            *norms = Result{int(pimpl->results.size()) - 1};
+        } else {
+            *norms = this->norms(out);
+        }
+    }
+    return out;
 }
 
 DeviceGraph::Functions DeviceGraph::combine(const std::vector<double>& c, const std::vector<Functions>& f) {

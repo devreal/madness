@@ -154,8 +154,9 @@ DeviceFunctions device_bsh_residual(World& world, DeviceFunctions& psi, DeviceFu
                                   : g.gaxpy_indexed(-2.0, v, orb, 1.0, after(p, F, 1, "fock_psi"), id, "Vpsi_tile");
                 auto conv = g.convolution(tops, vp, thresh, cache);
                 // -r = new psi - psi (see below)
-                auto rt = g.gaxpy_indexed(1.0, conv, id, -1.0, p, orb, "residual");
-                done.push_back(g.norms(rt));
+                DeviceGraph::Result rt_norms;
+                auto rt = g.gaxpy_indexed(1.0, conv, id, -1.0, p, orb, "residual", &rt_norms);
+                done.push_back(rt_norms);
                 if (acc) {
                     std::vector<long> all(N);
                     for (long i = 0; i < N; ++i) all[i] = i;

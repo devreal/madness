@@ -194,9 +194,12 @@ namespace madness {
         /// x. Every function of x or every function of y must be taken by some output; x, y and the
         /// result are in one group each. Not truncated. An operand whose map is the identity, with
         /// scalar 1, has its nodes passed on where the other has none, so it must not be fed with
-        /// keep (see mra::FunctionVector).
+        /// keep (see mra::FunctionVector). With norms, also ||out_j|| into *norms (as norms(out)),
+        /// computed by the kernel that forms the result (MRA_TTG_GAXPY_FUSED_NORMS=0: by norms());
+        /// no node is passed on unchanged then.
         Functions gaxpy_indexed(double a, Functions x, const std::vector<long>& ix, double b, Functions y,
-                                const std::vector<long>& iy, const std::string& name = "gaxpy_indexed");
+                                const std::vector<long>& iy, const std::string& name = "gaxpy_indexed",
+                                Result* norms = nullptr);
         /// sum_k c[k] f[k]_i for two or more sets f[k] of the same size, not truncated. Every node of the
         /// result is new, so the sets may be fed with keep (see mra::FunctionVector).
         Functions combine(const std::vector<double>& c, const std::vector<Functions>& f);
